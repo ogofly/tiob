@@ -308,7 +308,7 @@ print("ok: fragmented connect and large publish reassembly")
 PY
 [ $? -eq 0 ] || fail=1
 
-# 15. malformed UTF-8/control topic, invalid filter, and inbound QoS2 close the connection
+# 15. malformed UTF-8/control topic and invalid filter close; inbound QoS2 completes PUBREC/PUBREL/PUBCOMP
 python3 - "$H" "$P" <<'PY'
 import socket, sys
 host, port = sys.argv[1], int(sys.argv[2])
@@ -342,8 +342,16 @@ s.sendall(pkt(0x82, b"\x00\x01" + field(b"a/#/b") + b"\x00"))
 expect_closed(s, "invalid filter")
 s = fresh(b"qos2-in")
 s.sendall(pkt(0x34, field(b"q2") + b"\x00\x01" + b"x"))
-expect_closed(s, "inbound qos2 publish")
-print("ok: malformed UTF-8/filter and inbound QoS2 close connection")
+s.settimeout(1.0)
+if s.recv(4) != b"\x50\x02\x00\x01":
+    print("FAIL: inbound qos2 publish did not get PUBREC"); raise SystemExit(1)
+s.sendall(b"\x62\x02\x00\x01")
+if s.recv(4) != b"\x70\x02\x00\x01":
+    print("FAIL: PUBREL did not get PUBCOMP"); raise SystemExit(1)
+s.sendall(b"\xc0\x00")
+if s.recv(2) != b"\xd0\x00":
+    print("FAIL: ping after QoS2 handshake failed"); raise SystemExit(1)
+print("ok: malformed UTF-8/filter close; inbound QoS2 handshake completes")
 PY
 [ $? -eq 0 ] || fail=1
 

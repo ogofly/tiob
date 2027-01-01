@@ -55,13 +55,18 @@ pub fn Limits.standard() -> Limits {
 /// No timer is pending.
 pub const NO_DEADLINE: u64 = 18446744073709551615
 
+/// Outbound inflight states: QoS 1 awaits PUBACK, QoS 2 awaits PUBREC then PUBCOMP.
+pub const INFLIGHT_AWAIT_ACK: u8 = 0
+pub const INFLIGHT_AWAIT_PUBREC: u8 = 1
+pub const INFLIGHT_AWAIT_PUBCOMP: u8 = 2
+
 /// A retained message slot on one topic.
 pub struct Retained {
     pub alive: bool,
     pub seq: u64,
     pub topic: str,
     pub payload: Vec<u8>,
-    /// Publish QoS capped at 1; replayed at min(qos, granted).
+    /// Publish QoS (0, 1 or 2); replayed at min(qos, granted).
     pub qos: u8,
 }
 
@@ -69,30 +74,45 @@ pub struct Retained {
 pub enum OutItem {
     Control { bytes: std.bytes.Bytes }
     Publish { msg: u64, retain: bool }
-    Qos1 { msg: u64, retain: bool, pid: u16, dup: bool }
+    Qos { msg: u64, retain: bool, pid: u16, dup: bool, qos: u8 }
 }
 
-/// One outbound QoS 1 message awaiting its PUBACK.
+/// One outbound QoS 1/2 message awaiting acknowledgement.
 @derive(Copy)
 pub struct Inflight {
     pub pid: u16
     pub msg: u64
     pub retain: bool
-    /// Logical frame bytes (including packet id), counted once in `stored_bytes` until PUBACK.
+    /// Logical frame bytes (including packet id), counted once in `stored_bytes` until completion.
     pub logical: u64
     pub due: u64
     pub token: u64
+    /// 1 or 2.
+    pub qos: u8
+    /// INFLIGHT_AWAIT_ACK / AWAIT_PUBREC / AWAIT_PUBCOMP.
+    pub state: u8
 }
 
-/// One QoS 1 delivery waiting for an inflight slot (FIFO).
+/// One QoS 1/2 delivery waiting for an inflight slot (FIFO).
 @derive(Copy)
 pub struct Waiting {
     pub msg: u64
     pub retain: bool
     pub logical: u64
+    pub qos: u8
 }
 
-/// One subscription entry in the trie: session slot plus granted QoS (0 or 1).
+/// One inbound QoS 2 PUBLISH already answered with PUBREC and awaiting PUBREL.
+@derive(Copy)
+pub struct PendingIn {
+    pub pid: u16
+    pub msg: u64
+    pub retain: bool
+    /// Logical frame bytes charged to `stored_bytes` until PUBREL completes or the session ends.
+    pub logical: u64
+}
+
+/// One subscription entry in the trie: session slot plus granted QoS (0, 1 or 2).
 @derive(Copy)
 pub struct SubEntry {
     pub slot: u64,
@@ -122,20 +142,21 @@ pub struct Session {
     pub connected: bool,
     pub will: Option<Will>,
     pub filters: Vec<str>,
-    /// Granted QoS (0/1) aligned with `filters`.
+    /// Granted QoS (0/1/2) aligned with `filters`.
     pub grants: Vec<u8>,
     pub inbox: std.bytes.Bytes,
     pub outbox: Vec<OutItem>,
-    /// Logical encoded bytes currently in `outbox` (all frames, including QoS 1).
+    /// Logical encoded bytes currently in `outbox` (all frames, including QoS 1/2).
     pub outbox_len: u64,
-    /// Rendered QoS 1 frame bytes currently in `outbox` (already charged as logical bytes).
+    /// Rendered QoS 1/2 frame bytes currently in `outbox` (already charged as logical bytes).
     pub outbox_qos1: u64,
     /// Bytes handed to the runtime by `take_out` and not yet reported through `wrote`.
     pub inflight_out: u64,
-    /// Rendered QoS 1 frame bytes inside `inflight_out`.
+    /// Rendered QoS 1/2 frame bytes inside `inflight_out`.
     pub inflight_qos1: u64,
     pub inflight: Vec<Inflight>,
     pub waiting: Vec<Waiting>,
+    pub pending_in: Vec<PendingIn>,
     /// Sum of logical bytes of `waiting` entries.
     pub waiting_bytes: u64,
     pub keepalive: u16,
@@ -170,7 +191,8 @@ struct TimerItem {
     due: u64,
     /// Session slab slot; validity is also checked against a unique token.
     slot: u64,
-    /// 0 = keepalive, 1 = QoS 1 retransmit, 2 = offline session expiry.
+    /// 0 = keepalive, 1 = QoS 1 retransmit, 2 = offline expiry,
+    /// 3 = QoS 2 PUBLISH retransmit, 4 = QoS 2 PUBREL retransmit.
     kind: u8,
     pid: u16,
     token: u64,
@@ -314,6 +336,7 @@ priv fn empty_session() -> Session {
         inflight_qos1: 0,
         inflight: Vec.new(),
         waiting: Vec.new(),
+        pending_in: Vec.new(),
         waiting_bytes: 0,
         keepalive: 0,
         last_packet_at: 0,
@@ -365,6 +388,7 @@ pub fn open(mut b: Broker, handle: u64, now: u64) -> bool {
         inflight_qos1: 0,
         inflight: Vec.new(),
         waiting: Vec.new(),
+        pending_in: Vec.new(),
         waiting_bytes: 0,
         keepalive: 0,
         last_packet_at: now,
@@ -569,13 +593,16 @@ priv fn remove_session_at(mut b: Broker, slot: u64) -> Option<Session> {
     } else {
         b.sub_count = 0
     }
-    // QoS 1 logical bytes are in `stored`; rendered QoS 1 frames in outbox/inflight_out are not.
+    // QoS 1/2 logical bytes are in `stored`; rendered QoS 1/2 frames in outbox/inflight_out are not.
     let rendered = s.outbox_len + s.inflight_out
     let q1_rendered = s.outbox_qos1 + s.inflight_qos1
     let rendered_ctrl = if rendered >= q1_rendered { rendered - q1_rendered } else { 0 }
     let logical = s.waiting_bytes
     for i in 0..s.inflight.len() {
         logical += s.inflight[i].logical
+    }
+    for i in 0..s.pending_in.len() {
+        logical += s.pending_in[i].logical
     }
     let bytes = s.client_id.len() + rendered_ctrl + logical
     for i in 0..s.filters.len() {
@@ -599,8 +626,13 @@ priv fn remove_session_at(mut b: Broker, slot: u64) -> Option<Session> {
         let item = s.waiting[i]
         release_message(mut b, item.msg)
     }
+    for i in 0..s.pending_in.len() {
+        let item = s.pending_in[i]
+        release_message(mut b, item.msg)
+    }
     s.inflight.clear()
     s.waiting.clear()
+    s.pending_in.clear()
     s.outbox_len = 0
     s.outbox_qos1 = 0
     s.inflight_out = 0
@@ -625,7 +657,7 @@ priv fn release_frame(mut b: Broker, move item: OutItem) {
     match move item {
         .Control { bytes: _ } => (),
         .Publish { msg, retain: _ } => release_message(mut b, msg),
-        .Qos1 { msg, retain: _, pid: _, dup: _ } => release_message(mut b, msg),
+        .Qos { msg, retain: _, pid: _, dup: _, qos: _ } => release_message(mut b, msg),
     }
 }
 
@@ -666,9 +698,13 @@ pub fn take_out(mut b: Broker, handle: u64) -> std.bytes.Bytes {
                 push_publish(mut out, b.messages[msg].topic, b.messages[msg].payload.view_of(), retain)
                 release_message(mut b, msg)
             },
-            .Qos1 { msg, retain, pid, dup } => {
+            .Qos { msg, retain, pid, dup, qos } => {
                 let duplicate = if dup { Qos1Dup.Duplicate } else { Qos1Dup.Fresh }
-                push_publish_qos1(mut out, b.messages[msg].topic, b.messages[msg].payload.view_of(), retain, duplicate, pid)
+                if qos == 2 {
+                    push_publish_qos2(mut out, b.messages[msg].topic, b.messages[msg].payload.view_of(), retain, duplicate, pid)
+                } else {
+                    push_publish_qos1(mut out, b.messages[msg].topic, b.messages[msg].payload.view_of(), retain, duplicate, pid)
+                }
                 release_message(mut b, msg)
             },
         }
@@ -720,7 +756,7 @@ priv fn publish_frame_len(topic_len: u64, payload_len: u64) -> u64 {
     1 + varint_len(rem) + rem
 }
 
-priv fn publish_qos1_frame_len(topic_len: u64, payload_len: u64) -> u64 {
+priv fn publish_qos_frame_len(topic_len: u64, payload_len: u64) -> u64 {
     let rem = 2 + topic_len + 2 + payload_len
     1 + varint_len(rem) + rem
 }
@@ -748,6 +784,24 @@ priv fn queue_connack(mut b: Broker, mut s: Session, present: bool, code: u8) {
 priv fn queue_puback(mut b: Broker, mut s: Session, pkid: u16) {
     let frame = std.bytes.Bytes.new()
     push_puback(mut frame, pkid)
+    queue_control(mut b, mut s, move frame)
+}
+
+priv fn queue_pubrec(mut b: Broker, mut s: Session, pkid: u16) {
+    let frame = std.bytes.Bytes.new()
+    push_pubrec(mut frame, pkid)
+    queue_control(mut b, mut s, move frame)
+}
+
+priv fn queue_pubrel(mut b: Broker, mut s: Session, pkid: u16) {
+    let frame = std.bytes.Bytes.new()
+    push_pubrel(mut frame, pkid)
+    queue_control(mut b, mut s, move frame)
+}
+
+priv fn queue_pubcomp(mut b: Broker, mut s: Session, pkid: u16) {
+    let frame = std.bytes.Bytes.new()
+    push_pubcomp(mut frame, pkid)
     queue_control(mut b, mut s, move frame)
 }
 
@@ -804,6 +858,24 @@ priv fn find_inflight(s: Session, pid: u16) -> Option<u64> {
     .None
 }
 
+priv fn find_inflight_state(s: Session, pid: u16, state: u8) -> Option<u64> {
+    for i in 0..s.inflight.len() {
+        if s.inflight[i].pid == pid && s.inflight[i].state == state {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_pending_in(s: Session, pid: u16) -> Option<u64> {
+    for i in 0..s.pending_in.len() {
+        if s.pending_in[i].pid == pid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 /// Allocates the next free non-zero packet id for this session (1..=65535), wrapping around.
 priv fn alloc_pid(mut s: Session) -> Option<u16> {
     let start = if s.next_pid == 0 { 1 } else { s.next_pid.to_u64() }
@@ -821,11 +893,11 @@ priv fn alloc_pid(mut s: Session) -> Option<u16> {
     .None
 }
 
-/// Appends one QoS 1 PUBLISH frame for an inflight entry to the outbox (adds a message ref).
-priv fn push_qos1_frame(mut b: Broker, mut s: Session, msg: u64, retain: bool, pid: u16, dup: bool, flen: u64) {
+/// Appends one QoS 1/2 PUBLISH frame for an inflight entry to the outbox (adds a message ref).
+priv fn push_qos_frame(mut b: Broker, mut s: Session, msg: u64, retain: bool, pid: u16, dup: bool, flen: u64, qos: u8) {
     let refs = b.messages[msg].refs
     b.messages[msg].refs = refs + 1
-    s.outbox.push(OutItem.Qos1 { msg: msg, retain: retain, pid: pid, dup: dup })
+    s.outbox.push(OutItem.Qos { msg: msg, retain: retain, pid: pid, dup: dup, qos: qos })
     s.outbox_len += flen
     s.outbox_qos1 += flen
     cap(mut s, b.limits.max_outbox)
@@ -840,24 +912,26 @@ priv fn retry_delay(b: Broker) -> u64 {
 }
 
 /// Inserts a new inflight entry with a fresh timer and queues its first (DUP=0) frame.
-priv fn start_inflight(mut b: Broker, mut s: Session, slot: u64, msg: u64, retain: bool, logical: u64, pid: u16, now: u64) {
+priv fn start_inflight(mut b: Broker, mut s: Session, slot: u64, msg: u64, retain: bool, logical: u64, pid: u16, qos: u8, now: u64) {
     b.next_timer_token += 1
     let token = b.next_timer_token
     let due = sat_add(now, retry_delay(b))
-    s.inflight.push(Inflight { pid: pid, msg: msg, retain: retain, logical: logical, due: due, token: token })
-    heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: 1, pid: pid, token: token })
-    push_qos1_frame(mut b, mut s, msg, retain, pid, false, logical)
+    let state = if qos == 2 { INFLIGHT_AWAIT_PUBREC } else { INFLIGHT_AWAIT_ACK }
+    let kind: u8 = if qos == 2 { 3 } else { 1 }
+    s.inflight.push(Inflight { pid: pid, msg: msg, retain: retain, logical: logical, due: due, token: token, qos: qos, state: state })
+    heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: kind, pid: pid, token: token })
+    push_qos_frame(mut b, mut s, msg, retain, pid, false, logical, qos)
 }
 
-/// Queues one QoS 1 delivery: directly inflight if a window slot is free, else FIFO waiting.
+/// Queues one QoS 1/2 delivery: directly inflight if a window slot is free, else FIFO waiting.
 /// Logical bytes (full PUBLISH frame length) are charged once to `stored_bytes` here.
-priv fn emit_qos1(mut b: Broker, mut s: Session, slot: u64, msg_id: u64, retain: bool, check_stored: bool, now: u64) {
+priv fn emit_qos(mut b: Broker, mut s: Session, slot: u64, msg_id: u64, retain: bool, qos: u8, check_stored: bool, now: u64) {
     if s.closing {
         return
     }
     let topic_len = b.messages[msg_id].topic.len()
     let payload_len = b.messages[msg_id].payload.len()
-    let logical = publish_qos1_frame_len(topic_len, payload_len)
+    let logical = publish_qos_frame_len(topic_len, payload_len)
     let max_stored = b.limits.max_stored_bytes
     let used = stored_bytes(b)
     if check_stored && (logical > max_stored || used > max_stored - logical) {
@@ -870,23 +944,23 @@ priv fn emit_qos1(mut b: Broker, mut s: Session, slot: u64, msg_id: u64, retain:
     if s.waiting.is_empty() && s.inflight.len() < b.limits.max_inflight {
         let pid_opt = alloc_pid(mut s)
         if pid_opt is .Some(pid) {
-            start_inflight(mut b, mut s, slot, msg_id, retain, logical, pid, now)
+            start_inflight(mut b, mut s, slot, msg_id, retain, logical, pid, qos, now)
             return
         }
     }
-    s.waiting.push(Waiting { msg: msg_id, retain: retain, logical: logical })
+    s.waiting.push(Waiting { msg: msg_id, retain: retain, logical: logical, qos: qos })
     s.waiting_bytes += logical
 }
 
-/// Offline QoS 1 queueing: FIFO waiting only (no timers/frames). Drops the new message when
+/// Offline QoS 1/2 queueing: FIFO waiting only (no timers/frames). Drops the new message when
 /// either the per-session offline queue cap or the global stored cap would be exceeded.
-priv fn emit_qos1_offline(mut b: Broker, mut s: Session, msg_id: u64, retain: bool) {
+priv fn emit_qos_offline(mut b: Broker, mut s: Session, msg_id: u64, retain: bool, qos: u8) {
     if s.closing {
         return
     }
     let topic_len = b.messages[msg_id].topic.len()
     let payload_len = b.messages[msg_id].payload.len()
-    let logical = publish_qos1_frame_len(topic_len, payload_len)
+    let logical = publish_qos_frame_len(topic_len, payload_len)
     let max_queued = b.limits.max_queued_bytes
     if logical > max_queued || s.waiting_bytes > max_queued - logical {
         return
@@ -899,11 +973,11 @@ priv fn emit_qos1_offline(mut b: Broker, mut s: Session, msg_id: u64, retain: bo
     b.stored += logical
     let refs = b.messages[msg_id].refs
     b.messages[msg_id].refs = refs + 1
-    s.waiting.push(Waiting { msg: msg_id, retain: retain, logical: logical })
+    s.waiting.push(Waiting { msg: msg_id, retain: retain, logical: logical, qos: qos })
     s.waiting_bytes += logical
 }
 
-/// Promotes queued QoS 1 deliveries FIFO while the inflight window has room.
+/// Promotes queued QoS 1/2 deliveries FIFO while the inflight window has room.
 priv fn promote_waiting(mut b: Broker, mut s: Session, slot: u64, now: u64) {
     while !s.closing && !s.waiting.is_empty() && s.inflight.len() < b.limits.max_inflight {
         let pid_opt = alloc_pid(mut s)
@@ -921,7 +995,7 @@ priv fn promote_waiting(mut b: Broker, mut s: Session, slot: u64, now: u64) {
         } else {
             s.waiting_bytes = 0
         }
-        start_inflight(mut b, mut s, slot, item.msg, item.retain, item.logical, pid, now)
+        start_inflight(mut b, mut s, slot, item.msg, item.retain, item.logical, pid, item.qos, now)
     }
 }
 
@@ -1473,8 +1547,8 @@ priv fn replay_retained(mut b: Broker, mut s: Session, slot: u64, filter: str, g
         if delivery_qos == 0 {
             emit_msg_checked(mut b, mut s, msg, true, false)
         } else {
-            emit_qos1(mut b, mut s, slot, msg, true, false, now)
-            // Retained replay is exempt from max_stored_bytes; bound waiting for QoS 1 by max_outbox.
+            emit_qos(mut b, mut s, slot, msg, true, delivery_qos, false, now)
+            // Retained replay is exempt from max_stored_bytes; bound waiting for QoS 1/2 by max_outbox.
             if s.waiting_bytes > b.limits.max_outbox {
                 s.closing = true
             }
@@ -1508,7 +1582,7 @@ priv fn route_message(mut b: Broker, msg_id: u64, self_slot: u64, pub_qos: u8, n
             let cl = take_slot(mut b, slot)
             let k = 0
             while k < n && !cl.closing {
-                emit_qos1_offline(mut b, mut cl, msg_id, false)
+                emit_qos_offline(mut b, mut cl, msg_id, false, delivery_qos)
                 k += 1
             }
             put_slot(mut b, slot, move cl)
@@ -1523,7 +1597,7 @@ priv fn route_message(mut b: Broker, msg_id: u64, self_slot: u64, pub_qos: u8, n
             if delivery_qos == 0 {
                 emit_msg(mut b, mut cl, msg_id, false)
             } else {
-                emit_qos1(mut b, mut cl, slot, msg_id, false, true, now)
+                emit_qos(mut b, mut cl, slot, msg_id, false, delivery_qos, true, now)
             }
             k += 1
         }
@@ -1626,11 +1700,18 @@ priv fn timer_valid(b: Broker, item: TimerItem) -> bool {
         let due = b.sessions[slot].last_packet_at + b.sessions[slot].keepalive.to_u64() * 1500
         return due == item.due
     }
-    if item.kind == 1 {
+    if item.kind == 1 || item.kind == 3 || item.kind == 4 {
         if !b.sessions[slot].connected || b.sessions[slot].offline || b.sessions[slot].closing {
             return false
         }
-        let idx = find_inflight(b.sessions[slot], item.pid)
+        let state: u8 = if item.kind == 1 {
+            INFLIGHT_AWAIT_ACK
+        } else if item.kind == 3 {
+            INFLIGHT_AWAIT_PUBREC
+        } else {
+            INFLIGHT_AWAIT_PUBCOMP
+        }
+        let idx = find_inflight_state(b.sessions[slot], item.pid, state)
         if idx is .Some(i) {
             let .Some(ii) = idx else { return false }
             let e = b.sessions[slot].inflight[ii]
@@ -1694,10 +1775,11 @@ pub fn tick(mut b: Broker, now: u64) {
         }
         if item.kind == 0 {
             disconnect_slot(mut b, item.slot, now)
-        } else if item.kind == 1 {
+        } else if item.kind == 1 || item.kind == 3 {
             let slot = item.slot
             let s = take_slot(mut b, slot)
-            let idx_opt = find_inflight(s, item.pid)
+            let state: u8 = if item.kind == 1 { INFLIGHT_AWAIT_ACK } else { INFLIGHT_AWAIT_PUBREC }
+            let idx_opt = find_inflight_state(s, item.pid, state)
             if idx_opt is .Some(i) {
                 let entry = s.inflight[i]
                 if entry.token == item.token && entry.due == item.due {
@@ -1706,9 +1788,28 @@ pub fn tick(mut b: Broker, now: u64) {
                     let next_due = sat_add(now, retry_delay(b))
                     s.inflight[i].due = next_due
                     s.inflight[i].token = token
-                    push_qos1_frame(mut b, mut s, entry.msg, entry.retain, entry.pid, true, entry.logical)
+                    push_qos_frame(mut b, mut s, entry.msg, entry.retain, entry.pid, true, entry.logical, entry.qos)
                     if !s.closing {
-                        heap_push(mut b.timers, TimerItem { due: next_due, slot: slot, kind: 1, pid: entry.pid, token: token })
+                        heap_push(mut b.timers, TimerItem { due: next_due, slot: slot, kind: item.kind, pid: entry.pid, token: token })
+                    }
+                }
+            }
+            put_slot(mut b, slot, move s)
+        } else if item.kind == 4 {
+            let slot = item.slot
+            let s = take_slot(mut b, slot)
+            let idx_opt = find_inflight_state(s, item.pid, INFLIGHT_AWAIT_PUBCOMP)
+            if idx_opt is .Some(i) {
+                let entry = s.inflight[i]
+                if entry.token == item.token && entry.due == item.due {
+                    b.next_timer_token += 1
+                    let token = b.next_timer_token
+                    let next_due = sat_add(now, retry_delay(b))
+                    s.inflight[i].due = next_due
+                    s.inflight[i].token = token
+                    queue_pubrel(mut b, mut s, entry.pid)
+                    if !s.closing {
+                        heap_push(mut b.timers, TimerItem { due: next_due, slot: slot, kind: 4, pid: entry.pid, token: token })
                     }
                 }
             }
@@ -1749,6 +1850,9 @@ priv fn adopt_persistent_state(mut b: Broker, mut s: Session, mut old: Session, 
     let old_waiting = std.mem.replace(mut old.waiting, Vec.new())
     let prev_waiting = std.mem.replace(mut s.waiting, move old_waiting)
     let _ = prev_waiting
+    let old_pending = std.mem.replace(mut old.pending_in, Vec.new())
+    let prev_pending = std.mem.replace(mut s.pending_in, move old_pending)
+    let _ = prev_pending
     s.waiting_bytes = old.waiting_bytes
     old.waiting_bytes = 0
     s.next_pid = old.next_pid
@@ -1795,7 +1899,8 @@ priv fn adopt_online(mut b: Broker, mut s: Session, slot: u64, old_slot: u64, no
     adopt_persistent_state(mut b, mut s, mut old, old_slot, slot)
 }
 
-/// Resends all inflight QoS 1 frames DUP=1 in order with fresh retry timers, then promotes
+/// Resends all inflight entries in order with fresh retry timers (QoS 1 and QoS 2 awaiting
+/// PUBREC resend PUBLISH DUP=1; QoS 2 awaiting PUBCOMP resends PUBREL), then promotes
 /// waiting/offline queued entries FIFO while the inflight window has room.
 priv fn resend_inflight_and_promote(mut b: Broker, mut s: Session, slot: u64, now: u64) {
     for i in 0..s.inflight.len() {
@@ -1805,8 +1910,16 @@ priv fn resend_inflight_and_promote(mut b: Broker, mut s: Session, slot: u64, no
         let due = sat_add(now, retry_delay(b))
         s.inflight[i].due = due
         s.inflight[i].token = token
-        heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: 1, pid: entry.pid, token: token })
-        push_qos1_frame(mut b, mut s, entry.msg, entry.retain, entry.pid, true, entry.logical)
+        if entry.state == INFLIGHT_AWAIT_PUBCOMP {
+            heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: 4, pid: entry.pid, token: token })
+            queue_pubrel(mut b, mut s, entry.pid)
+        } else if entry.state == INFLIGHT_AWAIT_PUBREC {
+            heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: 3, pid: entry.pid, token: token })
+            push_qos_frame(mut b, mut s, entry.msg, entry.retain, entry.pid, true, entry.logical, 2)
+        } else {
+            heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: 1, pid: entry.pid, token: token })
+            push_qos_frame(mut b, mut s, entry.msg, entry.retain, entry.pid, true, entry.logical, 1)
+        }
     }
     promote_waiting(mut b, mut s, slot, now)
 }
@@ -1928,8 +2041,29 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
             }
         },
         .Publish { topic, payload, qos, retain, pkid } => {
-            if !s.connected || qos == 2 {
+            if !s.connected {
                 s.closing = true
+                return
+            }
+            if qos == 2 {
+                if find_pending_in(s, pkid).is_some() {
+                    // Duplicate PUBLISH for a pending packet id: acknowledge only, never redeliver.
+                    queue_pubrec(mut b, mut s, pkid)
+                    return
+                }
+                let logical = publish_qos_frame_len(topic.len(), payload.len())
+                let max_stored = b.limits.max_stored_bytes
+                let used = stored_bytes(b)
+                let over_pending = s.pending_in.len() >= b.limits.max_inflight
+                let over_stored = logical > max_stored || used > max_stored - logical
+                if over_pending || over_stored {
+                    s.closing = true
+                    return
+                }
+                b.stored += logical
+                let msg = alloc_message(mut b, move topic, move payload)
+                s.pending_in.push(PendingIn { pid: pkid, msg: msg, retain: retain, logical: logical })
+                queue_pubrec(mut b, mut s, pkid)
                 return
             }
             if qos == 1 {
@@ -1949,7 +2083,7 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                     if delivery_qos == 0 {
                         emit_msg(mut b, mut s, msg, false)
                     } else {
-                        emit_qos1(mut b, mut s, slot, msg, false, true, now)
+                        emit_qos(mut b, mut s, slot, msg, false, delivery_qos, true, now)
                     }
                     k += 1
                 }
@@ -1965,7 +2099,7 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
             let accepted: Vec<str> = []
             let accepted_qos: Vec<u8> = []
             for req in move filters {
-                let grant: u8 = if req.qos > 1 { 1 } else { req.qos }
+                let grant: u8 = req.qos
                 let existing = s.filters.contains(req.filter.clone())
                 if existing {
                     let idx_opt = filter_index(s, req.filter)
@@ -2034,7 +2168,92 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                 s.closing = true
                 return
             }
-            let idx_opt = find_inflight(s, pkid)
+            let idx_opt = find_inflight_state(s, pkid, INFLIGHT_AWAIT_ACK)
+            if idx_opt is .Some(idx) {
+                let entry = s.inflight[idx]
+                let gone = s.inflight.try_remove(idx)
+                if gone is .None {
+                    return
+                }
+                if b.stored >= entry.logical {
+                    b.stored -= entry.logical
+                } else {
+                    b.stored = 0
+                }
+                release_message(mut b, entry.msg)
+                promote_waiting(mut b, mut s, slot, now)
+            }
+        },
+        .Pubrec { pkid } => {
+            if !s.connected {
+                s.closing = true
+                return
+            }
+            let idx_opt = find_inflight_state(s, pkid, INFLIGHT_AWAIT_PUBREC)
+            if idx_opt is .Some(idx) {
+                b.next_timer_token += 1
+                let token = b.next_timer_token
+                let due = sat_add(now, retry_delay(b))
+                s.inflight[idx].state = INFLIGHT_AWAIT_PUBCOMP
+                s.inflight[idx].due = due
+                s.inflight[idx].token = token
+                heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: 4, pid: pkid, token: token })
+                queue_pubrel(mut b, mut s, pkid)
+            } else {
+                // Unknown PUBREC is answered with PUBREL without touching inflight state.
+                queue_pubrel(mut b, mut s, pkid)
+            }
+        },
+        .Pubrel { pkid } => {
+            if !s.connected {
+                s.closing = true
+                return
+            }
+            let idx_opt = find_pending_in(s, pkid)
+            if idx_opt is .Some(idx) {
+                let entry = s.pending_in[idx]
+                let gone = s.pending_in.try_remove(idx)
+                if gone is .None {
+                    return
+                }
+                if b.stored >= entry.logical {
+                    b.stored -= entry.logical
+                } else {
+                    b.stored = 0
+                }
+                queue_pubcomp(mut b, mut s, pkid)
+                if entry.retain {
+                    let rtopic = b.messages[entry.msg].topic.clone()
+                    let rpayload = b.messages[entry.msg].payload.clone()
+                    set_retained(mut b, rtopic, rpayload.view_of(), 2)
+                }
+                let self_matches = route_message(mut b, entry.msg, slot, 2, now)
+                for mi in 0..self_matches.len() {
+                    let n = self_matches[mi].count
+                    let sub_qos = self_matches[mi].qos
+                    let delivery_qos = if 2 < sub_qos { 2 } else { sub_qos }
+                    let k = 0
+                    while k < n && !s.closing {
+                        if delivery_qos == 0 {
+                            emit_msg(mut b, mut s, entry.msg, false)
+                        } else {
+                            emit_qos(mut b, mut s, slot, entry.msg, false, delivery_qos, true, now)
+                        }
+                        k += 1
+                    }
+                }
+                release_message(mut b, entry.msg)
+            } else {
+                // Duplicate or unknown PUBREL completes idempotently with no delivery.
+                queue_pubcomp(mut b, mut s, pkid)
+            }
+        },
+        .Pubcomp { pkid } => {
+            if !s.connected {
+                s.closing = true
+                return
+            }
+            let idx_opt = find_inflight_state(s, pkid, INFLIGHT_AWAIT_PUBCOMP)
             if idx_opt is .Some(idx) {
                 let entry = s.inflight[idx]
                 let gone = s.inflight.try_remove(idx)
@@ -2153,7 +2372,7 @@ test "subscribe matches wildcards and routes publishes" {
     let _ = take_out(mut b, 1)
     receive(mut b, 1, subscribe_pkt(5, "a/+/c", 2), 0)
     let suback = take_out(mut b, 1)
-    assert suback.view_of().eq(b"\x90\x03\x00\x05\x01")
+    assert suback.view_of().eq(b"\x90\x03\x00\x05\x02")
 
     assert open(mut b, 2, 0)
     receive(mut b, 2, connect_pkt("pub"), 0)
@@ -2177,7 +2396,7 @@ test "subscribe matches wildcards and routes publishes" {
     assert after.is_empty()
 }
 
-test "qos1 publish is acknowledged and delivered at qos1; qos2 closes" {
+test "qos1 publish is acknowledged and delivered at qos1; qos2 waits for PUBREL" {
     let b = new_broker()
     assert open(mut b, 1, 0)
     receive(mut b, 1, connect_pkt("sub"), 0)
@@ -2194,9 +2413,19 @@ test "qos1 publish is acknowledged and delivered at qos1; qos2 closes" {
     let got = take_out(mut b, 1)
     assert got.view_of().eq(b"\x32\x06\x00\x01t\x00\x01x")
     let _ = drain_out(mut b, 1)
+    receive(mut b, 1, b"\x40\x02\x00\x01", 0)
 
+    // Inbound QoS 2 is accepted with PUBREC but not routed until PUBREL completes.
     receive(mut b, 2, b"\x34\x06\x00\x01t\x00\x0ax", 0)
-    assert is_closing(b, 2)
+    let rec = take_out(mut b, 2)
+    assert rec.view_of().eq(b"\x50\x02\x00\x0a")
+    assert !is_closing(b, 2)
+    assert take_out(mut b, 1).is_empty()
+    receive(mut b, 2, b"\x62\x02\x00\x0a", 0)
+    let comp = take_out(mut b, 2)
+    assert comp.view_of().eq(b"\x70\x02\x00\x0a")
+    let q2got = take_out(mut b, 1)
+    assert q2got.view_of().eq(b"\x32\x06\x00\x01t\x00\x02x")
 }
 
 test "invalid subscribe filter closes the connection" {
@@ -3555,15 +3784,15 @@ test "exact filter retained replay is exempt from stored cap but still bounded b
 
 // ---- P1c QoS 1 tests ----
 
-test "suback grants min(requested, 1), replaces qos, and delivers min(pub, sub)" {
+test "suback grants requested qos, replaces qos, and delivers min(pub, sub)" {
     let b = new_broker()
     open_connected(mut b, 1, "sub")
     assert sub_code_qos(mut b, 1, 1, "q0", 0) == 0
     assert sub_code_qos(mut b, 1, 2, "q1", 1) == 1
-    assert sub_code_qos(mut b, 1, 3, "q2", 2) == 1
+    assert sub_code_qos(mut b, 1, 3, "q2", 2) == 2
     receive(mut b, 1, subscribe_pkt(4, "raw", 2), 0)
     let raw_suback = drain_out(mut b, 1)
-    assert raw_suback.view_of().eq(b"\x90\x03\x00\x04\x01")
+    assert raw_suback.view_of().eq(b"\x90\x03\x00\x04\x02")
 
     open_connected(mut b, 2, "pub")
     // QoS 1 publish to a QoS 0 subscriber is downgraded.
@@ -3592,7 +3821,7 @@ test "suback grants min(requested, 1), replaces qos, and delivers min(pub, sub)"
     let _ = drain_out(mut b, 2)
     let f3 = drain_out(mut b, 1)
     assert f3.view_of().eq(b"\x30\x05\x00\x02q1m")
-    assert sub_code_qos(mut b, 1, 6, "q1", 2) == 1
+    assert sub_code_qos(mut b, 1, 6, "q1", 2) == 2
     receive(mut b, 2, publish_qos1_pkt("q1", "m", 13), 0)
     let _ = drain_out(mut b, 2)
     let f4 = drain_out(mut b, 1)
@@ -3836,7 +4065,7 @@ test "retained messages keep publish qos and replay at min(stored, granted)" {
     receive(mut b, 4, subscribe_pkt(3, "r/0", 2), 0)
     let out2 = drain_out(mut b, 4)
     let want2 = std.bytes.Bytes.new()
-    push_suback(mut want2, 3, b"\x01")
+    push_suback(mut want2, 3, b"\x02")
     push_publish(mut want2, "r/0", b"v", true)
     assert out2.view_of().eq(want2.view_of())
 
@@ -3844,7 +4073,7 @@ test "retained messages keep publish qos and replay at min(stored, granted)" {
     assert ret_find(b, "r/1").is_none()
 }
 
-test "will qos 1 and 2 are capped at 1 and delivered at min(will, granted)" {
+test "will qos 0/1/2 is delivered at min(will, granted)" {
     let b = new_broker()
     open_connected(mut b, 1, "watch")
     assert sub_code_qos(mut b, 1, 1, "will/#", 1) == 1
@@ -3860,7 +4089,7 @@ test "will qos 1 and 2 are capped at 1 and delivered at min(will, granted)" {
     assert w1.view_of().eq(want1.view_of())
     receive(mut b, 1, b"\x40\x02\x00\x01", 0)
 
-    // Will QoS 2 is accepted and capped at 1.
+    // Will QoS 2 delivered to a QoS 1 subscriber stays min(2, 1) = QoS 1.
     assert open(mut b, 3, 0)
     receive(mut b, 3, connect_will_qos_pkt("v2", "will/x", "bye", 2, false), 0)
     let _ = drain_out(mut b, 3)
@@ -4640,4 +4869,860 @@ test "empty offline clean=0 sessions count toward offline cap" {
     assert b.offline_sessions == 1 && stored_bytes(b) == 2
     tick(mut b, 60004)
     assert stored_bytes(b) == 0 && b.by_client.len() == 0
+}
+
+// ---- P1e QoS 2 tests ----
+
+priv fn publish_qos2_pkt(topic: str, payload: str, pkid: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_publish_qos2(mut out, topic, payload, false, .Fresh, pkid)
+    out
+}
+
+priv fn publish_qos2_dup_pkt(topic: str, payload: str, pkid: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_publish_qos2(mut out, topic, payload, false, .Duplicate, pkid)
+    out
+}
+
+priv fn publish_qos2_retain_pkt(topic: str, payload: str, pkid: u16, retain: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_publish_qos2(mut out, topic, payload, retain, .Fresh, pkid)
+    out
+}
+
+priv fn pubrec_pkt(pkid: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_pubrec(mut out, pkid)
+    out
+}
+
+priv fn pubrel_pkt(pkid: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_pubrel(mut out, pkid)
+    out
+}
+
+priv fn pubcomp_pkt(pkid: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_pubcomp(mut out, pkid)
+    out
+}
+
+priv fn want_qos2_frame(topic: str, payload: str, retain: bool, dup: bool, pid: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let d = if dup { Qos1Dup.Duplicate } else { Qos1Dup.Fresh }
+    push_publish_qos2(mut out, topic, payload, retain, d, pid)
+    out
+}
+
+/// Publisher-side inbound QoS 2 handshake: PUBLISH -> PUBREC -> PUBREL -> PUBCOMP.
+priv fn inbound_qos2_complete(mut b: Broker, handle: u64, topic: str, payload: str, pkid: u16, retain: bool, now: u64) {
+    receive(mut b, handle, publish_qos2_retain_pkt(topic, payload, pkid, retain), now)
+    let rec = drain_out(mut b, handle)
+    let want_rec = pubrec_pkt(pkid)
+    assert rec.view_of().eq(want_rec.view_of())
+    receive(mut b, handle, pubrel_pkt(pkid), now)
+    let comp = drain_out(mut b, handle)
+    let want_comp = pubcomp_pkt(pkid)
+    assert comp.view_of().eq(want_comp.view_of())
+}
+
+test "inbound qos2 dedupes PUBLISH, routes once on PUBREL and stores retained then" {
+    let b = new_broker()
+    open_clean(mut b, 1, "s2", 0)
+    receive(mut b, 1, subscribe_pkt(1, "q/#", 2), 0)
+    let a2 = drain_out(mut b, 1)
+    let w2 = std.bytes.Bytes.new()
+    push_suback(mut w2, 1, b"\x02")
+    assert a2.view_of().eq(w2.view_of())
+    open_clean(mut b, 2, "s0", 0)
+    receive(mut b, 2, subscribe_pkt(1, "q/#", 0), 0)
+    let a0 = drain_out(mut b, 2)
+    let w0 = std.bytes.Bytes.new()
+    push_suback(mut w0, 1, b"\x00")
+    assert a0.view_of().eq(w0.view_of())
+    open_clean(mut b, 3, "pub", 0)
+    let base = stored_bytes(b)
+
+    receive(mut b, 3, publish_qos2_retain_pkt("q/x", "hi", 7, true), 0)
+    assert ret_find(b, "q/x").is_none()
+    let rec = drain_out(mut b, 3)
+    let want_rec = pubrec_pkt(7)
+    assert rec.view_of().eq(want_rec.view_of())
+    assert !is_closing(b, 3)
+    assert stored_bytes(b) == base + 11
+    assert drain_out(mut b, 1).is_empty() && drain_out(mut b, 2).is_empty()
+
+    // Duplicate PUBLISH (DUP=1) with the same pid: PUBREC again, no extra charge or delivery.
+    receive(mut b, 3, publish_qos2_dup_pkt("q/x", "hi", 7), 0)
+    let rec2 = drain_out(mut b, 3)
+    let want_rec2 = pubrec_pkt(7)
+    assert rec2.view_of().eq(want_rec2.view_of())
+    assert stored_bytes(b) == base + 11
+    assert ret_find(b, "q/x").is_none()
+    assert drain_out(mut b, 1).is_empty() && drain_out(mut b, 2).is_empty()
+
+    // PUBREL completes immediately with PUBCOMP, then stores retained and routes once.
+    receive(mut b, 3, pubrel_pkt(7), 0)
+    let comp = drain_out(mut b, 3)
+    let want_comp = pubcomp_pkt(7)
+    assert comp.view_of().eq(want_comp.view_of())
+    let found = ret_find(b, "q/x")
+    assert found is .Some(_)
+    let .Some(pair) = found else { return }
+    assert b.retained[pair.1].qos == 2
+    // base(13) + retained(5) + s2 inflight logical(11) + s0 frame(9) = 38
+    assert stored_bytes(b) == base + 5 + 11 + 9
+    let f2 = drain_out(mut b, 1)
+    let want_f2 = want_qos2_frame("q/x", "hi", false, false, 1)
+    assert f2.view_of().eq(want_f2.view_of())
+    let f0 = drain_out(mut b, 2)
+    let want_f0 = std.bytes.Bytes.new()
+    push_publish(mut want_f0, "q/x", b"hi", false)
+    assert f0.view_of().eq(want_f0.view_of())
+    assert stored_bytes(b) == base + 5 + 11
+    receive(mut b, 1, pubrec_pkt(1), 0)
+    let rel = drain_out(mut b, 1)
+    let want_rel = pubrel_pkt(1)
+    assert rel.view_of().eq(want_rel.view_of())
+    receive(mut b, 1, pubcomp_pkt(1), 0)
+    assert drain_out(mut b, 1).is_empty()
+    assert stored_bytes(b) == base + 5
+
+    // Duplicate PUBREL: PUBCOMP again, no delivery.
+    receive(mut b, 3, pubrel_pkt(7), 0)
+    let comp2 = drain_out(mut b, 3)
+    let want_comp2 = pubcomp_pkt(7)
+    assert comp2.view_of().eq(want_comp2.view_of())
+    assert drain_out(mut b, 1).is_empty() && drain_out(mut b, 2).is_empty()
+
+    // The same packet id can carry a new message afterwards.
+    receive(mut b, 3, publish_qos2_retain_pkt("q/x", "hi2", 7, true), 0)
+    let rec3 = drain_out(mut b, 3)
+    let want_rec3 = pubrec_pkt(7)
+    assert rec3.view_of().eq(want_rec3.view_of())
+    receive(mut b, 3, pubrel_pkt(7), 0)
+    let comp3 = drain_out(mut b, 3)
+    let want_comp3 = pubcomp_pkt(7)
+    assert comp3.view_of().eq(want_comp3.view_of())
+    let f2b = drain_out(mut b, 1)
+    let want_f2b = want_qos2_frame("q/x", "hi2", false, false, 2)
+    assert f2b.view_of().eq(want_f2b.view_of())
+    receive(mut b, 1, pubrec_pkt(2), 0)
+    let _ = drain_out(mut b, 1)
+    receive(mut b, 1, pubcomp_pkt(2), 0)
+    let f0b = drain_out(mut b, 2)
+    assert f0b.view_of().eq(want_f0.view_of()) == false
+    let want_f0b = std.bytes.Bytes.new()
+    push_publish(mut want_f0b, "q/x", b"hi2", false)
+    assert f0b.view_of().eq(want_f0b.view_of())
+}
+
+test "outbound qos2 handshake shares inflight window with qos1 and promotes waiting FIFO" {
+    let limits = Limits { max_inflight: 2, retry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_clean(mut b, 1, "sub", 0)
+    receive(mut b, 1, subscribe_pkt(1, "q2", 2), 0)
+    let sa1 = drain_out(mut b, 1)
+    let w1 = std.bytes.Bytes.new()
+    push_suback(mut w1, 1, b"\x02")
+    assert sa1.view_of().eq(w1.view_of())
+    receive(mut b, 1, subscribe_pkt(2, "q1", 1), 0)
+    let sa2 = drain_out(mut b, 1)
+    let w2 = std.bytes.Bytes.new()
+    push_suback(mut w2, 2, b"\x01")
+    assert sa2.view_of().eq(w2.view_of())
+    open_clean(mut b, 2, "pub", 0)
+
+    inbound_qos2_complete(mut b, 2, "q2", "a", 1, false, 0)
+    inbound_qos2_complete(mut b, 2, "q1", "b", 2, false, 0)
+    let out12 = drain_out(mut b, 1)
+    let want12 = std.bytes.Bytes.new()
+    push_publish_qos2(mut want12, "q2", b"a", false, .Fresh, 1)
+    push_publish_qos1(mut want12, "q1", b"b", false, .Fresh, 2)
+    assert out12.view_of().eq(want12.view_of())
+
+    inbound_qos2_complete(mut b, 2, "q2", "c", 3, false, 0)
+    inbound_qos2_complete(mut b, 2, "q1", "d", 4, false, 0)
+    assert drain_out(mut b, 1).is_empty()
+
+    // PUBACK for a QoS 2 pid is ignored and leaves state intact.
+    let before = stored_bytes(b)
+    receive(mut b, 1, b"\x40\x02\x00\x01", 0)
+    assert drain_out(mut b, 1).is_empty()
+    assert stored_bytes(b) == before
+
+    // PUBREC moves to AwaitPubcomp; PUBREL is sent but the window stays occupied.
+    receive(mut b, 1, pubrec_pkt(1), 0)
+    let rel1 = drain_out(mut b, 1)
+    let want_rel1 = pubrel_pkt(1)
+    assert rel1.view_of().eq(want_rel1.view_of())
+    assert drain_out(mut b, 1).is_empty()
+    receive(mut b, 1, pubcomp_pkt(1), 0)
+    let f3 = drain_out(mut b, 1)
+    let want3 = want_qos2_frame("q2", "c", false, false, 3)
+    assert f3.view_of().eq(want3.view_of())
+
+    // PUBACK frees the QoS 1 slot and promotes the waiting QoS 1 delivery.
+    receive(mut b, 1, b"\x40\x02\x00\x02", 0)
+    let f4 = drain_out(mut b, 1)
+    let want4 = std.bytes.Bytes.new()
+    push_publish_qos1(mut want4, "q1", b"d", false, .Fresh, 4)
+    assert f4.view_of().eq(want4.view_of())
+
+    // Complete both remaining entries; stored bytes return to ids and filters only.
+    receive(mut b, 1, pubrec_pkt(3), 0)
+    let rel3 = drain_out(mut b, 1)
+    let want_rel3 = pubrel_pkt(3)
+    assert rel3.view_of().eq(want_rel3.view_of())
+    receive(mut b, 1, pubcomp_pkt(3), 0)
+    receive(mut b, 1, b"\x40\x02\x00\x04", 0)
+    assert drain_out(mut b, 1).is_empty()
+    assert stored_bytes(b) == 10 // sub3 + q2(2) + q1(2) + pub3
+    closed(mut b, 1, 0)
+    closed(mut b, 2, 0)
+    assert stored_bytes(b) == 0
+}
+
+test "qos2 retransmits PUBLISH DUP until PUBREC, then PUBREL until PUBCOMP" {
+    let limits = Limits { max_inflight: 1, retry_ms: 100, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_clean(mut b, 1, "sub", 0)
+    receive(mut b, 1, subscribe_pkt(1, "rt", 2), 0)
+    let sa = drain_out(mut b, 1)
+    let wsa = std.bytes.Bytes.new()
+    push_suback(mut wsa, 1, b"\x02")
+    assert sa.view_of().eq(wsa.view_of())
+    open_clean(mut b, 2, "pub", 0)
+
+    inbound_qos2_complete(mut b, 2, "rt", "p", 9, false, 1000)
+    let f1 = drain_out(mut b, 1)
+    let wf1 = want_qos2_frame("rt", "p", false, false, 1)
+    assert f1.view_of().eq(wf1.view_of())
+    assert deadline(mut b) == 1100
+
+    tick(mut b, 1099)
+    assert drain_out(mut b, 1).is_empty()
+    tick(mut b, 1100)
+    let f2 = drain_out(mut b, 1)
+    let wf2 = want_qos2_frame("rt", "p", false, true, 1)
+    assert f2.view_of().eq(wf2.view_of())
+    assert deadline(mut b) == 1200
+
+    // PUBREC at 1150 switches to AwaitPubcomp and schedules PUBREL retransmission at 1250.
+    receive(mut b, 1, pubrec_pkt(1), 1150)
+    let rel = drain_out(mut b, 1)
+    let wrel = pubrel_pkt(1)
+    assert rel.view_of().eq(wrel.view_of())
+    assert deadline(mut b) == 1250
+    tick(mut b, 1249)
+    assert drain_out(mut b, 1).is_empty()
+    tick(mut b, 1250)
+    let rel2 = drain_out(mut b, 1)
+    assert rel2.view_of().eq(wrel.view_of())
+    assert deadline(mut b) == 1350
+    tick(mut b, 1350)
+    let rel3 = drain_out(mut b, 1)
+    assert rel3.view_of().eq(wrel.view_of())
+    assert deadline(mut b) == 1450
+
+    // PUBCOMP stops all retransmission and frees the inflight entry.
+    receive(mut b, 1, pubcomp_pkt(1), 1400)
+    assert drain_out(mut b, 1).is_empty()
+    assert deadline(mut b) == NO_DEADLINE
+    tick(mut b, 1450)
+    assert drain_out(mut b, 1).is_empty() && has(b, 1)
+    // Duplicate/unknown PUBCOMP is ignored.
+    receive(mut b, 1, pubcomp_pkt(1), 1460)
+    assert drain_out(mut b, 1).is_empty() && !is_closing(b, 1)
+    assert stored_bytes(b) == 8 // sub3 + filter2 + pub3
+
+    // A fresh delivery uses a new pid and starts with DUP=0.
+    inbound_qos2_complete(mut b, 2, "rt", "q", 10, false, 1500)
+    let f3 = drain_out(mut b, 1)
+    let wf3 = want_qos2_frame("rt", "q", false, false, 2)
+    assert f3.view_of().eq(wf3.view_of())
+}
+
+test "unknown PUBREC gets PUBREL, unknown PUBCOMP and PUBREL are safe, pre-connect acks close" {
+    let b = new_broker()
+    open_connected(mut b, 1, "c")
+    receive(mut b, 1, pubrec_pkt(9), 0)
+    let rel = drain_out(mut b, 1)
+    let wrel = pubrel_pkt(9)
+    assert rel.view_of().eq(wrel.view_of())
+    assert !is_closing(b, 1)
+    let slot = find_slot(b, 1) ?? 999
+    assert b.sessions[slot].inflight.is_empty()
+    assert stored_bytes(b) == 1
+    receive(mut b, 1, pubcomp_pkt(9), 0)
+    assert drain_out(mut b, 1).is_empty()
+    assert !is_closing(b, 1) && stored_bytes(b) == 1
+    receive(mut b, 1, pubrel_pkt(4660), 0)
+    let comp = drain_out(mut b, 1)
+    let wcomp = pubcomp_pkt(4660)
+    assert comp.view_of().eq(wcomp.view_of())
+    assert !is_closing(b, 1) && stored_bytes(b) == 1
+    assert b.sessions[slot].pending_in.is_empty()
+    closed(mut b, 1, 0)
+    assert stored_bytes(b) == 0
+
+    // PUBREC/PUBREL/PUBCOMP before CONNECT close the connection.
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, pubrec_pkt(1), 0)
+    assert is_closing(b, 2)
+    assert open(mut b, 3, 0)
+    receive(mut b, 3, pubrel_pkt(1), 0)
+    assert is_closing(b, 3)
+    assert open(mut b, 4, 0)
+    receive(mut b, 4, pubcomp_pkt(1), 0)
+    assert is_closing(b, 4)
+
+    // A QoS 1 inflight pid is not a valid PUBREC target: reply PUBREL, keep inflight until PUBACK.
+    open_clean(mut b, 5, "s", 0)
+    receive(mut b, 5, subscribe_pkt(1, "u", 1), 0)
+    let _ = drain_out(mut b, 5)
+    open_clean(mut b, 6, "p", 0)
+    receive(mut b, 6, publish_qos1_pkt("u", "x", 4), 0)
+    let pa = drain_out(mut b, 6)
+    let wpa = puback_pkt_bytes(4)
+    assert pa.view_of().eq(wpa.view_of())
+    let f1 = drain_out(mut b, 5)
+    let wf1 = want_qos1_frame("u", b"x", false, false, 1)
+    assert f1.view_of().eq(wf1.view_of())
+    assert stored_bytes(b) == 11 // s1 + u1 + p1 + inflight logical 8
+    receive(mut b, 5, pubrec_pkt(1), 0)
+    let ur = drain_out(mut b, 5)
+    let wur = pubrel_pkt(1)
+    assert ur.view_of().eq(wur.view_of())
+    receive(mut b, 5, b"\x40\x02\x00\x01", 0)
+    assert drain_out(mut b, 5).is_empty()
+    assert stored_bytes(b) == 3
+}
+
+priv fn puback_pkt_bytes(pkid: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_puback(mut out, pkid)
+    out
+}
+
+test "persistent session keeps outbound qos2 states across reconnect and clean=1 discards" {
+    let limits = Limits { max_inflight: 1, retry_ms: 60000, session_expiry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_persistent(mut b, 1, "p2", 0)
+    receive(mut b, 1, subscribe_pkt(1, "per", 2), 0)
+    let sa = drain_out(mut b, 1)
+    let wsa = std.bytes.Bytes.new()
+    push_suback(mut wsa, 1, b"\x02")
+    assert sa.view_of().eq(wsa.view_of())
+    open_clean(mut b, 2, "pub", 0)
+
+    inbound_qos2_complete(mut b, 2, "per", "m1", 1, false, 100)
+    let f1 = drain_out(mut b, 1)
+    let wf1 = want_qos2_frame("per", "m1", false, false, 1)
+    assert f1.view_of().eq(wf1.view_of())
+    closed(mut b, 1, 200)
+    assert deadline(mut b) == 60200
+
+    // AwaitPubrec resumes by resending PUBLISH DUP=1 with the same pid.
+    assert open(mut b, 3, 1000)
+    receive(mut b, 3, connect_mode_pkt("p2", false, 0), 1000)
+    let r1 = drain_out(mut b, 3)
+    let wr1 = std.bytes.Bytes.new()
+    wr1.push_bytes(b"\x20\x02\x01\x00")
+    push_publish_qos2(mut wr1, "per", b"m1", false, .Duplicate, 1)
+    assert r1.view_of().eq(wr1.view_of())
+    assert deadline(mut b) == 61000
+
+    // AwaitPubcomp resumes by resending only PUBREL.
+    receive(mut b, 3, pubrec_pkt(1), 1100)
+    let rel = drain_out(mut b, 3)
+    let wrel = pubrel_pkt(1)
+    assert rel.view_of().eq(wrel.view_of())
+    assert deadline(mut b) == 61100
+    closed(mut b, 3, 1200)
+    assert deadline(mut b) == 61200
+    assert open(mut b, 4, 1300)
+    receive(mut b, 4, connect_mode_pkt("p2", false, 0), 1300)
+    let r2 = drain_out(mut b, 4)
+    let wr2 = std.bytes.Bytes.new()
+    wr2.push_bytes(b"\x20\x02\x01\x00")
+    push_pubrel(mut wr2, 1)
+    assert r2.view_of().eq(wr2.view_of())
+    assert deadline(mut b) == 61300
+    receive(mut b, 4, pubcomp_pkt(1), 1400)
+    assert drain_out(mut b, 4).is_empty()
+    assert stored_bytes(b) == 8 // p2 2 + per3 + pub3
+    let slot4 = find_slot(b, 4) ?? 999
+    assert b.sessions[slot4].inflight.is_empty()
+
+    // clean=1 takeover discards a pending QoS 2 delivery and its accounting.
+    inbound_qos2_complete(mut b, 2, "per", "m2", 2, false, 1500)
+    let f2 = drain_out(mut b, 4)
+    let wf2 = want_qos2_frame("per", "m2", false, false, 2)
+    assert f2.view_of().eq(wf2.view_of())
+    assert open(mut b, 5, 1600)
+    receive(mut b, 5, connect_mode_pkt("p2", true, 0), 1600)
+    let c5 = drain_out(mut b, 5)
+    assert c5.view_of().eq(b"\x20\x02\x00\x00")
+    assert !has(b, 4) && has(b, 5)
+    assert stored_bytes(b) == 5 // new clean p2 2 + pub3
+    for i in 0..b.messages.len() {
+        assert !b.messages[i].alive
+    }
+    closed(mut b, 5, 1700)
+    closed(mut b, 2, 1700)
+    assert stored_bytes(b) == 0
+}
+
+test "persistent session keeps inbound qos2 pending across reconnect; clean=1 and expiry release" {
+    let limits = Limits { retry_ms: 60000, session_expiry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_clean(mut b, 1, "watch", 0)
+    receive(mut b, 1, subscribe_pkt(1, "ip/#", 1), 0)
+    let sa = drain_out(mut b, 1)
+    let wsa = std.bytes.Bytes.new()
+    push_suback(mut wsa, 1, b"\x01")
+    assert sa.view_of().eq(wsa.view_of())
+    open_persistent(mut b, 2, "ipub", 0)
+    // watch(5) + filter("ip/#" 4) + ipub(4) = 13
+    assert stored_bytes(b) == 13
+
+    receive(mut b, 2, publish_qos2_pkt("ip/x", "v", 3), 100)
+    let rec = drain_out(mut b, 2)
+    let wrec = pubrec_pkt(3)
+    assert rec.view_of().eq(wrec.view_of())
+    assert stored_bytes(b) == 13 + 11
+    closed(mut b, 2, 200)
+    assert drain_out(mut b, 1).is_empty()
+    assert stored_bytes(b) == 24
+
+    // Reconnect: inbound pending survives; PUBREL completes once and releases its charge.
+    assert open(mut b, 3, 1000)
+    receive(mut b, 3, connect_mode_pkt("ipub", false, 0), 1000)
+    let c3 = drain_out(mut b, 3)
+    assert c3.view_of().eq(b"\x20\x02\x01\x00")
+    receive(mut b, 3, pubrel_pkt(3), 1100)
+    let comp = drain_out(mut b, 3)
+    let wcomp = pubcomp_pkt(3)
+    assert comp.view_of().eq(wcomp.view_of())
+    let f = drain_out(mut b, 1)
+    let wf = want_qos1_frame("ip/x", b"v", false, false, 1)
+    assert f.view_of().eq(wf.view_of())
+    receive(mut b, 1, b"\x40\x02\x00\x01", 1200)
+    assert drain_out(mut b, 1).is_empty()
+    assert stored_bytes(b) == 13
+    receive(mut b, 3, pubrel_pkt(3), 1200)
+    let comp2 = drain_out(mut b, 3)
+    assert comp2.view_of().eq(wcomp.view_of())
+    assert drain_out(mut b, 1).is_empty()
+    assert stored_bytes(b) == 13
+
+    // clean=1 publisher drops incomplete inbound state on disconnect.
+    open_clean(mut b, 4, "c1", 1300)
+    receive(mut b, 4, publish_qos2_pkt("ip/y", "gone", 4), 1300)
+    let rec4 = drain_out(mut b, 4)
+    let wrec4 = pubrec_pkt(4)
+    assert rec4.view_of().eq(wrec4.view_of())
+    assert stored_bytes(b) == 13 + 2 + 14
+    closed(mut b, 4, 1400)
+    assert stored_bytes(b) == 13
+    assert drain_out(mut b, 1).is_empty()
+
+    // Expiry of an offline persistent publisher releases its pending inbound state too.
+    open_persistent(mut b, 5, "exp", 1500)
+    receive(mut b, 5, publish_qos2_pkt("ip/z", "x", 5), 1500)
+    let rec5 = drain_out(mut b, 5)
+    let wrec5 = pubrec_pkt(5)
+    assert rec5.view_of().eq(wrec5.view_of())
+    assert stored_bytes(b) == 13 + 3 + 11
+    closed(mut b, 5, 1600)
+    assert stored_bytes(b) == 27
+    tick(mut b, 61600)
+    assert stored_bytes(b) == 13
+    assert find_client_slot(b, "exp").is_none()
+    closed(mut b, 3, 20000)
+    closed(mut b, 1, 20000)
+    tick(mut b, 80000)
+    assert stored_bytes(b) == 0
+    for i in 0..b.messages.len() {
+        assert !b.messages[i].alive
+    }
+}
+
+test "qos2 logical accounting is exact from enqueue through PUBREC, PUBREL, PUBCOMP and release" {
+    let limits = Limits { max_inflight: 1, retry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_clean(mut b, 1, "s", 0)
+    receive(mut b, 1, subscribe_pkt(1, "t", 2), 0)
+    let sa = drain_out(mut b, 1)
+    let wsa = std.bytes.Bytes.new()
+    push_suback(mut wsa, 1, b"\x02")
+    assert sa.view_of().eq(wsa.view_of())
+    open_clean(mut b, 2, "p", 0)
+    assert stored_bytes(b) == 3
+
+    // Inbound PUBLISH ("t"/"a" = 8 logical bytes) plus its PUBREC control frame.
+    receive(mut b, 2, publish_qos2_pkt("t", "a", 9), 0)
+    assert stored_bytes(b) == 3 + 8 + 4
+    let rec = drain_out(mut b, 2)
+    let wrec = pubrec_pkt(9)
+    assert rec.view_of().eq(wrec.view_of())
+    assert stored_bytes(b) == 11
+
+    // PUBREL releases pending inbound bytes, queues PUBCOMP, and routes one QoS 2 delivery.
+    receive(mut b, 2, pubrel_pkt(9), 0)
+    assert stored_bytes(b) == 3 + 4 + 8
+    let comp = drain_out(mut b, 2)
+    let wcomp = pubcomp_pkt(9)
+    assert comp.view_of().eq(wcomp.view_of())
+    assert stored_bytes(b) == 11
+    let f1 = drain_out(mut b, 1)
+    let wf1 = want_qos2_frame("t", "a", false, false, 1)
+    assert f1.view_of().eq(wf1.view_of())
+    assert stored_bytes(b) == 11
+
+    // PUBREC queue PUBREL control; PUBREL occupies stored until wrote.
+    receive(mut b, 1, pubrec_pkt(1), 0)
+    assert stored_bytes(b) == 11 + 4
+    let rel = drain_out(mut b, 1)
+    let wrel = pubrel_pkt(1)
+    assert rel.view_of().eq(wrel.view_of())
+    assert stored_bytes(b) == 11
+
+    // Second QoS 2 delivery waits FIFO and is charged once.
+    receive(mut b, 2, publish_qos2_pkt("t", "b", 10), 0)
+    assert stored_bytes(b) == 11 + 8 + 4
+    let rec2 = drain_out(mut b, 2)
+    let wrec2 = pubrec_pkt(10)
+    assert rec2.view_of().eq(wrec2.view_of())
+    assert stored_bytes(b) == 11 + 8
+    receive(mut b, 2, pubrel_pkt(10), 0)
+    assert stored_bytes(b) == 11 + 8 + 4
+    let comp2 = drain_out(mut b, 2)
+    let wcomp2 = pubcomp_pkt(10)
+    assert comp2.view_of().eq(wcomp2.view_of())
+    assert stored_bytes(b) == 19
+    assert drain_out(mut b, 1).is_empty()
+
+    // PUBCOMP completes the first delivery and promotes the waiting one without double charging.
+    receive(mut b, 1, pubcomp_pkt(1), 0)
+    assert stored_bytes(b) == 11
+    let f2 = drain_out(mut b, 1)
+    let wf2 = want_qos2_frame("t", "b", false, false, 2)
+    assert f2.view_of().eq(wf2.view_of())
+    assert stored_bytes(b) == 11
+    receive(mut b, 1, pubrec_pkt(2), 0)
+    let rel2 = drain_out(mut b, 1)
+    let wrel2 = pubrel_pkt(2)
+    assert rel2.view_of().eq(wrel2.view_of())
+    receive(mut b, 1, pubcomp_pkt(2), 0)
+    assert stored_bytes(b) == 3
+    assert drain_out(mut b, 1).is_empty()
+    for i in 0..b.messages.len() {
+        assert !b.messages[i].alive
+    }
+    closed(mut b, 1, 0)
+    closed(mut b, 2, 0)
+    assert stored_bytes(b) == 0
+}
+
+test "retained and will qos2 deliver at min(stored or will, granted) with retain semantics" {
+    let b = new_broker()
+    open_clean(mut b, 1, "pub", 0)
+    inbound_qos2_complete(mut b, 1, "r/1", "rv", 5, true, 0)
+    let found = ret_find(b, "r/1")
+    assert found is .Some(_)
+    let .Some(pair) = found else { return }
+    assert b.retained[pair.1].qos == 2
+
+    open_clean(mut b, 2, "sub2", 0)
+    receive(mut b, 2, subscribe_pkt(1, "r/#", 2), 0)
+    let out2 = drain_out(mut b, 2)
+    let want2 = std.bytes.Bytes.new()
+    push_suback(mut want2, 1, b"\x02")
+    push_publish_qos2(mut want2, "r/1", b"rv", true, .Fresh, 1)
+    assert out2.view_of().eq(want2.view_of())
+    receive(mut b, 2, pubrec_pkt(1), 0)
+    let rel2 = drain_out(mut b, 2)
+    let wrel2 = pubrel_pkt(1)
+    assert rel2.view_of().eq(wrel2.view_of())
+    receive(mut b, 2, pubcomp_pkt(1), 0)
+    assert drain_out(mut b, 2).is_empty()
+
+    open_clean(mut b, 3, "sub1", 0)
+    receive(mut b, 3, subscribe_pkt(1, "r/#", 1), 0)
+    let out1 = drain_out(mut b, 3)
+    let want1 = std.bytes.Bytes.new()
+    push_suback(mut want1, 1, b"\x01")
+    push_publish_qos1(mut want1, "r/1", b"rv", true, .Fresh, 1)
+    assert out1.view_of().eq(want1.view_of())
+    receive(mut b, 3, b"\x40\x02\x00\x01", 0)
+
+    open_clean(mut b, 4, "sub0", 0)
+    receive(mut b, 4, subscribe_pkt(1, "r/#", 0), 0)
+    let out0 = drain_out(mut b, 4)
+    let want0 = std.bytes.Bytes.new()
+    push_suback(mut want0, 1, b"\x00")
+    push_publish(mut want0, "r/1", b"rv", true)
+    assert out0.view_of().eq(want0.view_of())
+
+    // Will QoS 2 to a QoS 2 subscriber.
+    open_clean(mut b, 5, "watch", 0)
+    receive(mut b, 5, subscribe_pkt(1, "will/#", 2), 0)
+    let wsa = drain_out(mut b, 5)
+    let wwsa = std.bytes.Bytes.new()
+    push_suback(mut wwsa, 1, b"\x02")
+    assert wsa.view_of().eq(wwsa.view_of())
+    assert open(mut b, 6, 0)
+    receive(mut b, 6, connect_will_qos_pkt("v", "will/w", "bye", 2, false), 0)
+    let _ = drain_out(mut b, 6)
+    closed(mut b, 6, 0)
+    let wp = drain_out(mut b, 5)
+    let wwp = want_qos2_frame("will/w", "bye", false, false, 1)
+    assert wp.view_of().eq(wwp.view_of())
+    receive(mut b, 5, pubrec_pkt(1), 0)
+    let wrel = drain_out(mut b, 5)
+    assert wrel.view_of().eq(pubrel_pkt(1).view_of())
+    receive(mut b, 5, pubcomp_pkt(1), 0)
+
+    // Retained will QoS 2 is stored at QoS 2 and replayed with retain=1.
+    assert open(mut b, 7, 0)
+    receive(mut b, 7, connect_will_qos_pkt("v2", "will/r", "last", 2, true), 0)
+    let _ = drain_out(mut b, 7)
+    closed(mut b, 7, 0)
+    let wlive = drain_out(mut b, 5)
+    let wwlive = want_qos2_frame("will/r", "last", false, false, 2)
+    assert wlive.view_of().eq(wwlive.view_of())
+    receive(mut b, 5, pubrec_pkt(2), 0)
+    let wrel2 = drain_out(mut b, 5)
+    let wwrel2 = pubrel_pkt(2)
+    assert wrel2.view_of().eq(wwrel2.view_of())
+    receive(mut b, 5, pubcomp_pkt(2), 0)
+    let wf = ret_find(b, "will/r")
+    assert wf is .Some(_)
+    let .Some(wpair) = wf else { return }
+    assert b.retained[wpair.1].qos == 2
+    open_clean(mut b, 8, "late", 0)
+    receive(mut b, 8, subscribe_pkt(1, "will/r", 2), 0)
+    let late = drain_out(mut b, 8)
+    let wlate = std.bytes.Bytes.new()
+    push_suback(mut wlate, 1, b"\x02")
+    push_publish_qos2(mut wlate, "will/r", b"last", true, .Fresh, 1)
+    assert late.view_of().eq(wlate.view_of())
+}
+
+test "timer heap mixes keepalive, qos1, qos2 PUBLISH, qos2 PUBREL and expiry with stale entries" {
+    let limits = Limits { max_inflight: 1, retry_ms: 1000, session_expiry_ms: 5000, max_offline_sessions: 10, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_persistent(mut b, 1, "exp", 0)
+    closed(mut b, 1, 100) // expiry 5100
+    assert open(mut b, 2, 200)
+    receive(mut b, 2, connect_ka_pkt("ka", 4), 200) // keepalive 6200
+    let _ = drain_out(mut b, 2)
+
+    open_clean(mut b, 10, "pub", 0)
+    open_clean(mut b, 3, "c", 0)
+    receive(mut b, 3, subscribe_pkt(1, "c", 1), 0)
+    let _ = drain_out(mut b, 3)
+    receive(mut b, 10, publish_qos1_pkt("c", "a", 1), 300)
+    let _ = drain_out(mut b, 10)
+    let _ = drain_out(mut b, 3)
+
+    open_clean(mut b, 4, "d", 0)
+    receive(mut b, 4, subscribe_pkt(1, "d", 2), 0)
+    let _ = drain_out(mut b, 4)
+    inbound_qos2_complete(mut b, 10, "d", "a", 2, false, 400)
+    let _ = drain_out(mut b, 4)
+
+    open_clean(mut b, 5, "e", 0)
+    receive(mut b, 5, subscribe_pkt(1, "e", 2), 0)
+    let _ = drain_out(mut b, 5)
+    inbound_qos2_complete(mut b, 10, "e", "a", 3, false, 500)
+    let _ = drain_out(mut b, 5)
+    receive(mut b, 5, pubrec_pkt(1), 500)
+    let _ = drain_out(mut b, 5)
+
+    assert deadline(mut b) == 1300
+    tick(mut b, 1300)
+    let rc = drain_out(mut b, 3)
+    let wrc = want_qos1_frame("c", b"a", false, true, 1)
+    assert rc.view_of().eq(wrc.view_of())
+    assert deadline(mut b) == 1400
+    tick(mut b, 1400)
+    let rd = drain_out(mut b, 4)
+    let wrd = want_qos2_frame("d", "a", false, true, 1)
+    assert rd.view_of().eq(wrd.view_of())
+    assert deadline(mut b) == 1500
+    tick(mut b, 1500)
+    let re = drain_out(mut b, 5)
+    let wre = pubrel_pkt(1)
+    assert re.view_of().eq(wre.view_of())
+    assert deadline(mut b) == 2300
+
+    // Complete all three; their queued retry timers become stale.
+    receive(mut b, 3, b"\x40\x02\x00\x01", 1600)
+    receive(mut b, 4, pubrec_pkt(1), 1650)
+    let rel_d = drain_out(mut b, 4)
+    let wrel_d = pubrel_pkt(1)
+    assert rel_d.view_of().eq(wrel_d.view_of())
+    receive(mut b, 4, pubcomp_pkt(1), 1700)
+    receive(mut b, 5, pubcomp_pkt(1), 1750)
+    assert drain_out(mut b, 3).is_empty()
+    assert drain_out(mut b, 4).is_empty()
+    assert drain_out(mut b, 5).is_empty()
+    assert deadline(mut b) == 5100
+
+    tick(mut b, 5099)
+    assert find_client_slot(b, "exp") is .Some(_)
+    tick(mut b, 5100)
+    assert find_client_slot(b, "exp").is_none()
+    assert deadline(mut b) == 6200
+    tick(mut b, 6199)
+    assert has(b, 2)
+    tick(mut b, 6200)
+    assert !has(b, 2)
+    assert deadline(mut b) == NO_DEADLINE
+}
+
+test "qos2 inbound pending caps and stored limit rules" {
+    let lim1 = Limits { max_inflight: 1, retry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(lim1, test_seed())
+    open_clean(mut b, 1, "p", 0)
+    receive(mut b, 1, publish_qos2_pkt("t", "a", 1), 0)
+    let rec = drain_out(mut b, 1)
+    let wrec = pubrec_pkt(1)
+    assert rec.view_of().eq(wrec.view_of())
+    assert !is_closing(b, 1) && stored_bytes(b) == 9
+    // A second distinct pid over the per-session pending cap closes without appending.
+    receive(mut b, 1, publish_qos2_pkt("t", "b", 2), 0)
+    assert is_closing(b, 1)
+    assert take_out(mut b, 1).is_empty()
+    assert stored_bytes(b) == 9
+    closed(mut b, 1, 100)
+    assert stored_bytes(b) == 0
+
+    let lim2 = Limits { max_stored_bytes: 9, max_inflight: 20, ..Limits.standard() }
+    let c = Broker.new(lim2, test_seed())
+    open_clean(mut c, 1, "p", 0)
+    receive(mut c, 1, publish_qos2_pkt("t", "a", 1), 0)
+    let rec2 = drain_out(mut c, 1)
+    assert rec2.view_of().eq(wrec.view_of())
+    assert !is_closing(c, 1) && stored_bytes(c) == 9
+    receive(mut c, 1, publish_qos2_pkt("t", "b", 2), 0)
+    assert is_closing(c, 1)
+    assert take_out(mut c, 1).is_empty()
+    assert stored_bytes(c) == 9
+    closed(mut c, 1, 100)
+    assert stored_bytes(c) == 0
+}
+
+test "qos2 routed publish over max_stored closes receiver without appending" {
+    let lim = Limits { max_stored_bytes: 12, max_inflight: 20, retry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(lim, test_seed())
+    open_clean(mut b, 1, "s", 0)
+    receive(mut b, 1, subscribe_pkt(1, "t", 2), 0)
+    let sa = drain_out(mut b, 1)
+    let wsa = std.bytes.Bytes.new()
+    push_suback(mut wsa, 1, b"\x02")
+    assert sa.view_of().eq(wsa.view_of())
+    open_clean(mut b, 2, "p", 0)
+    assert stored_bytes(b) == 3
+
+    receive(mut b, 2, publish_qos2_pkt("t", "a", 1), 0)
+    let rec = drain_out(mut b, 2)
+    let wrec = pubrec_pkt(1)
+    assert rec.view_of().eq(wrec.view_of())
+    assert stored_bytes(b) == 11
+    receive(mut b, 2, pubrel_pkt(1), 0)
+    let comp = drain_out(mut b, 2)
+    let wcomp = pubcomp_pkt(1)
+    assert comp.view_of().eq(wcomp.view_of())
+    assert is_closing(b, 1)
+    assert take_out(mut b, 1).is_empty()
+    assert stored_bytes(b) == 3
+    closed(mut b, 1, 100)
+    assert stored_bytes(b) == 1
+    closed(mut b, 2, 100)
+    assert stored_bytes(b) == 0
+}
+
+test "offline qos2 queue keeps target qos and max_queued_bytes accounting" {
+    let lim = Limits { max_queued_bytes: 20, max_inflight: 20, retry_ms: 60000, session_expiry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(lim, test_seed())
+    open_persistent(mut b, 1, "off", 0)
+    receive(mut b, 1, subscribe_pkt(1, "k", 2), 0)
+    let sa = drain_out(mut b, 1)
+    let wsa = std.bytes.Bytes.new()
+    push_suback(mut wsa, 1, b"\x02")
+    assert sa.view_of().eq(wsa.view_of())
+    closed(mut b, 1, 0)
+    open_clean(mut b, 2, "pub", 0)
+    assert stored_bytes(b) == 7
+    inbound_qos2_complete(mut b, 2, "k", "aaaa", 1, false, 0)
+    assert stored_bytes(b) == 18
+    inbound_qos2_complete(mut b, 2, "k", "bbbb", 2, false, 0)
+    assert stored_bytes(b) == 18
+    inbound_qos2_complete(mut b, 2, "k", "cc", 3, false, 0)
+    assert stored_bytes(b) == 27
+
+    assert open(mut b, 3, 100)
+    receive(mut b, 3, connect_mode_pkt("off", false, 0), 100)
+    let out = drain_out(mut b, 3)
+    let want = std.bytes.Bytes.new()
+    want.push_bytes(b"\x20\x02\x01\x00")
+    push_publish_qos2(mut want, "k", b"aaaa", false, .Fresh, 1)
+    push_publish_qos2(mut want, "k", b"cc", false, .Fresh, 2)
+    assert out.view_of().eq(want.view_of())
+    assert stored_bytes(b) == 27
+    receive(mut b, 3, pubrec_pkt(1), 100)
+    let r1 = drain_out(mut b, 3)
+    let wr1 = pubrel_pkt(1)
+    assert r1.view_of().eq(wr1.view_of())
+    receive(mut b, 3, pubrec_pkt(2), 100)
+    let r2 = drain_out(mut b, 3)
+    let wr2 = pubrel_pkt(2)
+    assert r2.view_of().eq(wr2.view_of())
+    receive(mut b, 3, pubcomp_pkt(1), 100)
+    receive(mut b, 3, pubcomp_pkt(2), 100)
+    assert drain_out(mut b, 3).is_empty()
+    assert stored_bytes(b) == 7
+    closed(mut b, 3, 200)
+    closed(mut b, 2, 200)
+    assert stored_bytes(b) == 4
+    tick(mut b, 60200)
+    assert stored_bytes(b) == 0
+}
+
+test "qos2 retransmissions obey max_outbox for PUBLISH and PUBREL" {
+    let lim = Limits { max_inflight: 1, retry_ms: 100, max_outbox: 8, ..Limits.standard() }
+    let b = Broker.new(lim, test_seed())
+    open_clean(mut b, 1, "s", 0)
+    receive(mut b, 1, subscribe_pkt(1, "t", 2), 0)
+    let _ = drain_out(mut b, 1)
+    open_clean(mut b, 2, "p", 0)
+    inbound_qos2_complete(mut b, 2, "t", "a", 3, false, 0)
+    assert !is_closing(b, 1)
+    tick(mut b, 100)
+    assert is_closing(b, 1)
+    let frames = take_out(mut b, 1)
+    assert frames.len() == 16 // first frame 8 + DUP copy 8 pushed over the cap
+
+    let plim = Limits { max_inflight: 1, retry_ms: 100, max_outbox: 7, ..Limits.standard() }
+    let c = Broker.new(plim, test_seed())
+    open_clean(mut c, 1, "s", 0)
+    receive(mut c, 1, subscribe_pkt(1, "t", 2), 0)
+    let _ = drain_out(mut c, 1)
+    open_clean(mut c, 2, "p", 0)
+    inbound_qos2_complete(mut c, 2, "t", "", 3, false, 0)
+    let f0 = drain_out(mut c, 1)
+    assert f0.len() == 7 // minimum QoS 2 frame fits exactly in max_outbox
+    receive(mut c, 1, pubrec_pkt(1), 0)
+    assert !is_closing(c, 1) // one PUBREL (4 bytes) fits
+    // PUBREL retransmission at 100 pushes outbox to 8 > 7 and marks closing.
+    tick(mut c, 100)
+    assert is_closing(c, 1)
+    let rels = take_out(mut c, 1)
+    assert rels.len() == 8
 }

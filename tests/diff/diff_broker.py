@@ -31,16 +31,6 @@ ALLOWED = {
         "for the unsupported MQTT 3.1 protocol level ([MQTT-3.1.2-1]/[MQTT-3.1.2-2]; deferred)",
         lambda a, b: b == [["after", "20020001", True]],
     ),
-    "subscribe qos 2": (
-        "QoS 2 outbound is not supported (README known limitation): tio caps the SUBACK grant at "
-        "max supported QoS 1 ([MQTT-3.8.4-5]) where Mosquitto grants the requested QoS 2",
-        lambda a, b: b == [["connack", "20020000", False], ["suback", "9003000701", False]],
-    ),
-    "publish qos2 deferred closes": (
-        "QoS 2 inbound is not supported yet (deferred, documented in README): tio closes the connection on an "
-        "inbound QoS 2 PUBLISH instead of completing PUBREC/PUBREL/PUBCOMP ([MQTT-3.3.4]/[MQTT-4.3.3])",
-        lambda a, b: b == [["connack", "20020000", False], ["after", "", True]],
-    ),
 }
 
 
@@ -368,6 +358,53 @@ SCRIPTED = [
      [("send", b"\x00\x00"), ("recv", "after")]),
     ("reserved packet type 15 closes",
      [("send", b"\xf0\x00"), ("recv", "after")]),
+    ("publish qos2 handshake and dedupe", [
+        ("send", CONNECT_OK), ("recv", "connack"),
+        ("send", publish_pkt(b"a", b"x", kind=0x34, pkid=7)), ("recv", "pubrec"),
+        ("send", publish_pkt(b"a", b"x", kind=0x3C, pkid=7)), ("recv", "pubrec dup"),
+        ("send", pkt(0x62, b"\x00\x07")), ("recv", "pubcomp"),
+        ("send", pkt(0x62, b"\x00\x07")), ("recv", "pubcomp dup"),
+        ("send", PINGREQ), ("recv", "pingresp"),
+    ]),
+    ("publish qos2 reused pid new message", [
+        ("send", CONNECT_OK), ("recv", "connack"),
+        ("send", publish_pkt(b"a", b"x", kind=0x34, pkid=7)), ("recv", "pubrec"),
+        ("send", pkt(0x62, b"\x00\x07")), ("recv", "pubcomp"),
+        ("send", publish_pkt(b"a", b"y", kind=0x34, pkid=7)), ("recv", "pubrec again"),
+        ("send", pkt(0x62, b"\x00\x07")), ("recv", "pubcomp again"),
+    ]),
+    ("unknown pubrel still gets pubcomp", [
+        ("send", CONNECT_OK), ("recv", "connack"),
+        ("send", pkt(0x62, b"\x12\x34")), ("recv", "pubcomp"),
+        ("send", PINGREQ), ("recv", "pingresp"),
+    ]),
+    ("unknown pubrec gets pubrel", [
+        ("send", CONNECT_OK), ("recv", "connack"),
+        ("send", pkt(0x50, b"\x00\x09")), ("recv", "pubrel"),
+        ("send", pkt(0x70, b"\x00\x09")), ("recv", "after pubcomp?"),
+        ("send", PINGREQ), ("recv", "pingresp"),
+    ]),
+    ("unknown pubcomp is ignored", [
+        ("send", CONNECT_OK), ("recv", "connack"),
+        ("send", pkt(0x70, b"\x00\x09")),
+        ("send", PINGREQ), ("recv", "pingresp"),
+    ]),
+    ("pubrel wrong flags closes", [
+        ("send", CONNECT_OK), ("recv", "connack"),
+        ("send", pkt(0x60, b"\x00\x01")), ("recv", "after"),
+    ]),
+    ("pubrel wrong length closes", [
+        ("send", CONNECT_OK), ("recv", "connack"),
+        ("send", pkt(0x62, b"\x00\x01\x00")), ("recv", "after"),
+    ]),
+    ("pubrec wrong flags closes", [
+        ("send", CONNECT_OK), ("recv", "connack"),
+        ("send", pkt(0x52, b"\x00\x01")), ("recv", "after"),
+    ]),
+    ("pubcomp wrong flags closes", [
+        ("send", CONNECT_OK), ("recv", "connack"),
+        ("send", pkt(0x72, b"\x00\x01")), ("recv", "after"),
+    ]),
     ("remaining length 5 bytes closes",
      [("send", b"\x30\xff\xff\xff\xff\x01"), ("recv", "after")]),
     ("publish body shorter than topic closes",

@@ -4,7 +4,7 @@ namespace tio
 /// Largest accepted remaining length; a larger packet closes the connection.
 pub const MAX_PACKET: u64 = 1048576
 
-/// CONNECT will message; `qos` is capped at 1 (the highest outbound QoS supported).
+/// CONNECT will message; `qos` is the original will QoS (0, 1 or 2).
 pub struct Will {
     pub topic: str
     pub payload: Vec<u8>
@@ -25,6 +25,9 @@ pub enum Packet {
     Subscribe { pkid: u16, filters: Vec<SubReq> }
     Unsubscribe { pkid: u16, filters: Vec<str> }
     Puback { pkid: u16 }
+    Pubrec { pkid: u16 }
+    Pubrel { pkid: u16 }
+    Pubcomp { pkid: u16 }
     Pingreq
     Disconnect
 }
@@ -107,20 +110,20 @@ pub fn push_publish(mut out: std.bytes.Bytes, topic: str, payload: [u8], retain:
     out.push_bytes(payload)
 }
 
-/// Whether an outbound QoS 1 PUBLISH is a first send or a retransmission.
+/// Whether an outbound QoS 1/2 PUBLISH is a first send or a retransmission.
 @derive(Copy)
 pub enum Qos1Dup {
     Fresh
     Duplicate
 }
 
-/// An outbound QoS 1 PUBLISH with packet id `pkid` (fixed header 0x32, DUP -> 0x3A, retain +1).
-pub fn push_publish_qos1(mut out: std.bytes.Bytes, topic: str, payload: [u8], retain: bool, duplicate: Qos1Dup, pkid: u16) {
+/// Shared encoder for outbound QoS 1/2 PUBLISH packets.
+priv fn push_publish_qos(mut out: std.bytes.Bytes, topic: str, payload: [u8], qos: u8, retain: bool, duplicate: Qos1Dup, pkid: u16) {
     let dup = match duplicate {
         .Duplicate => true,
         .Fresh => false,
     }
-    let kind: u8 = 0x32 | if dup { 0x08 } else { 0x00 } | if retain { 0x01 } else { 0x00 }
+    let kind: u8 = 0x30 | ((qos & 3) << 1) | if dup { 0x08 } else { 0x00 } | if retain { 0x01 } else { 0x00 }
     out.push_byte(kind)
     push_remaining(mut out, 2 + topic.len() + 2 + payload.len())
     out.push_u16_be(topic.len().to_u16())
@@ -129,8 +132,36 @@ pub fn push_publish_qos1(mut out: std.bytes.Bytes, topic: str, payload: [u8], re
     out.push_bytes(payload)
 }
 
+/// An outbound QoS 1 PUBLISH with packet id `pkid` (fixed header 0x32, DUP -> 0x3A, retain +1).
+pub fn push_publish_qos1(mut out: std.bytes.Bytes, topic: str, payload: [u8], retain: bool, duplicate: Qos1Dup, pkid: u16) {
+    push_publish_qos(mut out, topic, payload, 1, retain, duplicate, pkid)
+}
+
+/// An outbound QoS 2 PUBLISH with packet id `pkid` (fixed header 0x34, DUP -> 0x3C, retain +1).
+pub fn push_publish_qos2(mut out: std.bytes.Bytes, topic: str, payload: [u8], retain: bool, duplicate: Qos1Dup, pkid: u16) {
+    push_publish_qos(mut out, topic, payload, 2, retain, duplicate, pkid)
+}
+
 pub fn push_puback(mut out: std.bytes.Bytes, pkid: u16) {
     out.push_byte(0x40)
+    out.push_byte(2)
+    out.push_u16_be(pkid)
+}
+
+pub fn push_pubrec(mut out: std.bytes.Bytes, pkid: u16) {
+    out.push_byte(0x50)
+    out.push_byte(2)
+    out.push_u16_be(pkid)
+}
+
+pub fn push_pubrel(mut out: std.bytes.Bytes, pkid: u16) {
+    out.push_byte(0x62)
+    out.push_byte(2)
+    out.push_u16_be(pkid)
+}
+
+pub fn push_pubcomp(mut out: std.bytes.Bytes, pkid: u16) {
+    out.push_byte(0x70)
     out.push_byte(2)
     out.push_u16_be(pkid)
 }
@@ -174,6 +205,33 @@ pub fn parse_packet(kind: u8, body: [u8]) -> Packet fails { ParseError } {
             fail ParseError.Malformed
         }
         Packet.Puback { pkid: pkid }
+    } else if typ == 5 {
+        if flags != 0 {
+            fail ParseError.Malformed
+        }
+        let pkid = read_u16(body, 0)?
+        if body.len() != 2 || pkid == 0 {
+            fail ParseError.Malformed
+        }
+        Packet.Pubrec { pkid: pkid }
+    } else if typ == 6 {
+        if flags != 2 {
+            fail ParseError.Malformed
+        }
+        let pkid = read_u16(body, 0)?
+        if body.len() != 2 || pkid == 0 {
+            fail ParseError.Malformed
+        }
+        Packet.Pubrel { pkid: pkid }
+    } else if typ == 7 {
+        if flags != 0 {
+            fail ParseError.Malformed
+        }
+        let pkid = read_u16(body, 0)?
+        if body.len() != 2 || pkid == 0 {
+            fail ParseError.Malformed
+        }
+        Packet.Pubcomp { pkid: pkid }
     } else if typ == 12 {
         if flags != 0 || !body.is_empty() {
             fail ParseError.Malformed
@@ -328,8 +386,7 @@ priv fn parse_connect(flags: u8, body: [u8]) -> Packet fails { ParseError } {
         }
         let (wpayload, w2) = read_bin(body, w1)?
         at = w2
-        let capped_qos = if will_qos > 1 { 1 } else { will_qos }
-        .Some(Will { topic: wtopic, payload: wpayload, retain: will_retain, qos: capped_qos })
+        .Some(Will { topic: wtopic, payload: wpayload, retain: will_retain, qos: will_qos })
     } else {
         .None
     }
@@ -500,12 +557,12 @@ test "CONNECT parses client id, clean session and will" {
         },
         _ => false,
     }
-    // Will QoS 2 is accepted and capped at 1.
+    // Will QoS 2 is preserved as 2.
     let will_q2 = b"\x00\x04MQTT\x04\x16\x00\x3c\x00\x02c3\x00\x03w/t\x00\x01x"
     let p4 = parse_packet(0x10, will_q2)?
     assert match p4 {
         .Connect { will, .. } => match will {
-            .Some(w) => w.qos == 1,
+            .Some(w) => w.qos == 2,
             .None => false,
         },
         _ => false,
@@ -545,6 +602,14 @@ test "PUBLISH parses qos, retain, packet id and payload" {
     let q1 = b"\x00\x03a/b\x00\x07hi"
     assert match parse_packet(0x32, q1)? {
         .Publish { qos, pkid, .. } => qos == 1 && pkid == 7,
+        _ => false,
+    }
+    assert match parse_packet(0x34, q1)? {
+        .Publish { qos, pkid, .. } => qos == 2 && pkid == 7,
+        _ => false,
+    }
+    assert match parse_packet(0x3C, q1)? {
+        .Publish { qos, pkid, retain, .. } => qos == 2 && pkid == 7 && !retain,
         _ => false,
     }
     let ret = b"\x00\x03a/b"
@@ -616,8 +681,23 @@ test "server packets encode" {
     push_publish_qos1(mut out, "a/b", b"", true, .Duplicate, 258)
     assert out.view_of().eq(b"\x3b\x07\x00\x03a/b\x01\x02")
     out.clear()
+    push_publish_qos2(mut out, "a/b", b"hi", false, .Fresh, 1)
+    assert out.view_of().eq(b"\x34\x09\x00\x03a/b\x00\x01hi")
+    out.clear()
+    push_publish_qos2(mut out, "a/b", b"", true, .Duplicate, 258)
+    assert out.view_of().eq(b"\x3d\x07\x00\x03a/b\x01\x02")
+    out.clear()
     push_puback(mut out, 258)
     assert out.view_of().eq(b"\x40\x02\x01\x02")
+    out.clear()
+    push_pubrec(mut out, 258)
+    assert out.view_of().eq(b"\x50\x02\x01\x02")
+    out.clear()
+    push_pubrel(mut out, 258)
+    assert out.view_of().eq(b"\x62\x02\x01\x02")
+    out.clear()
+    push_pubcomp(mut out, 258)
+    assert out.view_of().eq(b"\x70\x02\x01\x02")
     out.clear()
     push_suback(mut out, 7, b"\x00\x80")
     assert out.view_of().eq(b"\x90\x04\x00\x07\x00\x80")
@@ -699,4 +779,31 @@ test "PUBACK parses only canonical two-byte bodies" {
     assert parse_code(0x40, b"") == 1
     assert parse_code(0x40, b"\x00") == 1
     assert parse_code(0x40, b"\x00\x01\x02") == 1
+}
+
+test "PUBREC, PUBREL and PUBCOMP parse only canonical flags, length and packet id" {
+    assert match parse_packet(0x50, b"\x12\x34")? {
+        .Pubrec { pkid } => pkid == 4660,
+        _ => false,
+    }
+    assert match parse_packet(0x62, b"\x12\x34")? {
+        .Pubrel { pkid } => pkid == 4660,
+        _ => false,
+    }
+    assert match parse_packet(0x70, b"\x12\x34")? {
+        .Pubcomp { pkid } => pkid == 4660,
+        _ => false,
+    }
+    // Fixed-header flags must be 0 for PUBREC/PUBCOMP and 2 for PUBREL.
+    assert parse_code(0x52, b"\x00\x01") == 1
+    assert parse_code(0x60, b"\x00\x01") == 1
+    assert parse_code(0x72, b"\x00\x01") == 1
+    // Bodies must be exactly two bytes with a non-zero packet id.
+    let codes: Vec<u8> = [0x50, 0x62, 0x70]
+    for code in codes {
+        assert parse_code(code, b"") == 1
+        assert parse_code(code, b"\x00") == 1
+        assert parse_code(code, b"\x00\x00") == 1
+        assert parse_code(code, b"\x00\x01\x00") == 1
+    }
 }

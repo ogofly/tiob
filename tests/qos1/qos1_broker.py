@@ -7,7 +7,7 @@ Usage:
     python3 tests/qos1/qos1_broker.py [--bin ./tio]
 
 Contract under test:
-  - SUBACK grants min(requested QoS, 1): 0->0, 1->1, 2->1.
+  - SUBACK grants requested QoS (0/1/2); QoS 1 delivery details are covered here.
   - Delivery QoS = min(publish QoS, subscription granted QoS), including retained replay
     and wills (will QoS capped at 1).
   - Outbound QoS 1 PUBLISH: packet id != 0, DUP=0 first time; acked by client PUBACK.
@@ -265,13 +265,14 @@ def close_quiet(s):
 
 # ---- tests ------------------------------------------------------------------
 
-def test_suback_grants_capped_at_1(bin_path):
+def test_suback_grants_requested_qos(bin_path):
+    # Since QoS 2 is supported, SUBACK grants the requested QoS as-is (0/1/2).
     b = BrokerProc(bin_path).start()
     try:
         c = connect_ok(b.port, b"c")
         assert subscribe_code(c, 1, b"g0", 0) == 0
         assert subscribe_code(c, 2, b"g1", 1) == 1
-        assert subscribe_code(c, 3, b"g2", 2) == 1, "QoS 2 request must be granted 1 (max supported)"
+        assert subscribe_code(c, 3, b"g2", 2) == 2, "QoS 2 request must be granted 2"
         close_quiet(c)
     finally:
         b.stop()
@@ -471,7 +472,8 @@ def test_unknown_and_duplicate_puback_ignored(bin_path):
         b.stop()
 
 
-def test_will_qos_capped_at_1(bin_path):
+def test_will_qos2_delivered_at_min_with_granted(bin_path):
+    # The watcher is granted QoS 1, so a will sent with QoS 1 or 2 arrives at QoS 1.
     b = BrokerProc(bin_path).start()
     try:
         watch = connect_ok(b.port, b"watch")
@@ -486,7 +488,7 @@ def test_will_qos_capped_at_1(bin_path):
         assert p["pkid"] not in (None, 0)
         send_puback(watch, p["pkid"])
 
-        # Victim 2: will QoS 2 is capped at the supported max (1).
+        # Victim 2: will QoS 2, watcher granted 1 -> min(2, 1) = QoS 1.
         v2 = connect_ok(b.port, b"v2", flags=0x02 | 0x04 | (2 << 3), extra=will)
         v2.close()
         p2 = expect_publish(watch, timeout=2.0)
@@ -499,13 +501,13 @@ def test_will_qos_capped_at_1(bin_path):
 
 
 TESTS = [
-    ("suback grants capped at 1", test_suback_grants_capped_at_1),
+    ("suback grants requested qos", test_suback_grants_requested_qos),
     ("delivery qos and downgrade", test_delivery_qos_and_downgrade),
     ("retained qos", test_retained_qos),
     ("inflight window and packet ids", test_inflight_window_and_packet_ids),
     ("retransmission DUP until PUBACK", test_retransmission_dup_until_puback),
     ("unknown and duplicate PUBACK ignored", test_unknown_and_duplicate_puback_ignored),
-    ("will qos capped at 1", test_will_qos_capped_at_1),
+    ("will qos2 delivered at min with granted", test_will_qos2_delivered_at_min_with_granted),
 ]
 
 
