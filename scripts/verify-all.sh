@@ -6,6 +6,7 @@ scripts/verify-p1f.sh
 scripts/verify-persistence.sh
 scripts/verify-auth.sh
 scripts/verify-ops.sh
+scripts/verify-scale.sh --conns 1000 --fanout 10 --soak-seconds 20
 scripts/verify-conformance.sh
 scripts/mutant-check.sh
 scripts/verify-clients.sh

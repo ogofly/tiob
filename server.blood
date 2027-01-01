@@ -91,11 +91,23 @@ struct Sock {
     read_used: u64
     /// First time the runtime saw this connection closing (ms); 0 = not yet observed.
     closing_since: u64
+    /// Currently registered poll interest bitmask (INTEREST_READ / INTEREST_WRITE).
+    interest: u8
+    /// True while the handle sits in `Server.dirty_q`.
+    dirty: bool
 }
 
 struct Server {
     broker: Broker
     socks: Vec<Sock>
+    /// handle -> index in `socks` (swap-removed on close).
+    index: std.Map<u64, u64>
+    /// Handles that need a sweep pass (kernel-dirty or runtime-marked).
+    dirty_q: Vec<u64>
+    /// Handles currently observed closing, for timeout tracking without a full scan.
+    closing: Vec<u64>
+    /// Reusable receive buffer.
+    rx: std.bytes.Bytes
     round: u64
 }
 
@@ -126,9 +138,21 @@ priv fn random_seed() -> [u8; 16] needs { std.sys.Random } fails { std.os.Errno 
     seed
 }
 
+priv fn new_server(move broker: Broker) -> Server {
+    Server {
+        broker: broker,
+        socks: Vec.new(),
+        index: std.Map.new<u64, u64>(),
+        dirty_q: Vec.new(),
+        closing: Vec.new(),
+        rx: std.bytes.Bytes.with_capacity(READ_CHUNK),
+        round: 0,
+    }
+}
+
 pub fn Server.new(limits: Limits) -> Server needs { std.sys.Random } fails { std.os.Errno } {
     let seed = random_seed()?
-    Server { broker: Broker.new(limits, seed), socks: Vec.new(), round: 0 }
+    new_server(Broker.new(limits, seed))
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -171,7 +195,7 @@ priv fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> S
         let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
         if n == 0 { .Ended } else { .Moved(n) }
     } catch {
-        err => step_of(err)
+        err => step_of(err),
     }
 }
 
@@ -180,28 +204,57 @@ priv fn write_some(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> Step needs 
     try {
         .Moved(std.sys.Net.send_from(fd, tx, from)?)
     } catch {
-        err => step_of(err)
+        err => step_of(err),
     }
 }
 
-priv fn find_sock(socks: Vec<Sock>, handle: u64) -> Option<u64> {
-    let items = socks.view_of()
-    for i in 0..items.len() {
-        if items[i].handle == handle {
-            return .Some(i)
+priv fn sock_index(s: Server, handle: u64) -> Option<u64> {
+    let .Some(i) = s.index.get_cloned(handle) else { return .None }
+    if i >= s.socks.len() || s.socks[i].handle != handle {
+        return .None
+    }
+    .Some(i)
+}
+
+priv fn mark_sock_dirty(mut s: Server, handle: u64) {
+    let idx = sock_index(s, handle)
+    if idx is .Some(i) {
+        let .Some(ii) = idx else { return }
+        if !s.socks[ii].dirty {
+            s.socks[ii].dirty = true
+            s.dirty_q.push(handle)
         }
     }
-    .None
 }
 
-priv fn take_sock(mut s: Server, handle: u64) -> Option<Sock> {
-    let .Some(i) = find_sock(s.socks, handle) else { return .None }
-    try { .Some(s.socks.swap_remove(i)?) } catch { std.NotFound {} => .None }
+priv fn remove_sock(mut s: Server, handle: u64) -> Option<Sock> {
+    let .Some(i) = sock_index(s, handle) else { return .None }
+    let _ = s.index.remove(handle)
+    let removed = try { .Some(s.socks.swap_remove(i)?) } catch { std.NotFound {} => .None }
+    if removed is .Some(_) && i < s.socks.len() {
+        let next_handle = s.socks[i].handle
+        s.index.insert(next_handle, i)
+    }
+    removed
 }
 
-/// Removes the socket at index 0 (swap-remove), so the sweep visits each socket once.
-priv fn take_first_sock(mut s: Server) -> Option<Sock> {
-    try { .Some(s.socks.remove(0)?) } catch { std.NotFound {} => .None }
+priv fn put_sock(mut s: Server, move sock: Sock) {
+    let idx = s.socks.len()
+    s.index.insert(sock.handle, idx)
+    s.socks.push(move sock)
+}
+
+/// Pulls kernel-side dirty handles into the runtime sweep queue.
+priv fn drain_kernel_dirty(mut s: Server) {
+    loop {
+        let handles = take_dirty_handles(mut s.broker)
+        if handles.is_empty() {
+            break
+        }
+        for i in 0..handles.len() {
+            mark_sock_dirty(mut s, handles[i])
+        }
+    }
 }
 
 /// Closes a client socket and tells the kernel the connection is gone.
@@ -212,10 +265,21 @@ priv fn close_sock(mut s: Server, mut poll: std.sys.Poller, move sock: Sock, now
     closed(mut s.broker, handle, now)
 }
 
+/// Removes and closes the socket registered under `handle`, notifying the kernel.
+priv fn close_handle(mut s: Server, mut poll: std.sys.Poller, handle: u64, now: u64) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let taken = remove_sock(mut s, handle)
+    let .Some(sock) = taken else { return false }
+    close_sock(mut s, mut poll, move sock, now)
+    true
+}
+
 /// Writes pending bytes, pulling more from the kernel outbox when pending is empty.
 priv fn try_send(mut s: Server, mut sock: Sock, now: u64) -> Sent needs { std.sys.Net } {
     loop {
         if sock.pending.is_empty() {
+            if !has_outbox(s.broker, sock.handle) {
+                return .Done
+            }
             let out = take_out(mut s.broker, sock.handle)
             if out.is_empty() {
                 return .Done
@@ -245,7 +309,19 @@ priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd,
         let raw = client.borrow().raw_fd()
         let handle = raw.to_u64() + 1
         if watch_token(mut poll, raw, handle, std.sys.Interest.of(.Readable)) && open(mut s.broker, handle, now) {
-            s.socks.push(Sock { handle: handle, raw: raw, fd: move client, pending: std.bytes.Bytes.with_capacity(256), read_round: round, read_used: 0, closing_since: 0 })
+            let idx = s.socks.len()
+            s.index.insert(handle, idx)
+            s.socks.push(Sock {
+                handle: handle,
+                raw: raw,
+                fd: move client,
+                pending: std.bytes.Bytes.with_capacity(256),
+                read_round: round,
+                read_used: 0,
+                closing_since: 0,
+                interest: INTEREST_READ,
+                dirty: false,
+            })
         } else {
             std.sys.Net.close_quiet(move client)
         }
@@ -255,24 +331,24 @@ priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd,
 /// Handles one poll event for client `handle`: reads at most the round allowance once (unless
 /// paused by outbox backpressure or holding kernel buffered work); sending happens in the sweep.
 priv fn on_client(mut s: Server, mut poll: std.sys.Poller, handle: u64, writable: bool, dead: bool, now: u64, round: u64) needs { std.sys.Poll, std.sys.Net } {
-    let .Some(sock) = take_sock(mut s, handle) else { return }
-    if sock.read_round != round {
-        sock.read_round = round
-        sock.read_used = 0
+    let idx_opt = sock_index(s, handle)
+    if idx_opt is .None {
+        return
     }
     if dead {
+        let taken = remove_sock(mut s, handle)
+        let .Some(sock) = taken else { return }
         // Peer closed or errored: drain bytes that arrived before EOF so in-flight packets are not lost.
-        let rx = std.bytes.Bytes.with_capacity(4096)
         loop {
             let allowed = read_allowance(sock.read_used)
             if allowed == 0 {
                 break
             }
-            match read_some(sock.fd, mut rx, allowed) {
+            s.rx.clear()
+            match read_some(sock.fd, mut s.rx, allowed) {
                 .Moved(n) => {
                     sock.read_used += n
-                    receive(mut s.broker, handle, rx.view_of(), now)
-                    rx.clear()
+                    receive(mut s.broker, handle, s.rx.view_of(), now)
                 },
                 _ => break,
             }
@@ -281,29 +357,32 @@ priv fn on_client(mut s: Server, mut poll: std.sys.Poller, handle: u64, writable
         return
     }
     if writable {
-        // Progress on sending is made by the sweep.
-        s.socks.push(move sock)
+        mark_sock_dirty(mut s, handle)
         return
     }
     if !should_read(s.broker, handle) || has_work_for(s.broker, handle) {
-        // Paused on the high-water mark, or kernel inbox already has work to pump.
-        s.socks.push(move sock)
         return
+    }
+    let taken = remove_sock(mut s, handle)
+    let .Some(sock) = taken else { return }
+    if sock.read_round != round {
+        sock.read_round = round
+        sock.read_used = 0
     }
     let allowed = read_allowance(sock.read_used)
     if allowed == 0 {
-        s.socks.push(move sock)
+        put_sock(mut s, move sock)
         return
     }
-    let rx = std.bytes.Bytes.with_capacity(4096)
-    match read_some(sock.fd, mut rx, allowed) {
+    s.rx.clear()
+    match read_some(sock.fd, mut s.rx, allowed) {
         .Moved(n) => {
             sock.read_used += n
-            receive(mut s.broker, handle, rx.view_of(), now)
-            s.socks.push(move sock)
+            receive(mut s.broker, handle, s.rx.view_of(), now)
+            put_sock(mut s, move sock)
         },
         .Blocked => {
-            s.socks.push(move sock)
+            put_sock(mut s, move sock)
         },
         _ => {
             close_sock(mut s, mut poll, move sock, now)
@@ -311,38 +390,44 @@ priv fn on_client(mut s: Server, mut poll: std.sys.Poller, handle: u64, writable
     }
 }
 
-/// Sends what it can, updates poll interest, and closes finished/closing/taken-over sockets.
-/// Returns how many sessions were removed, so the caller can sweep again after wills fan out.
-priv fn sweep_once(mut s: Server, mut poll: std.sys.Poller, now: u64, closing_timeout_ms: u64) -> u64 needs { std.sys.Poll, std.sys.Net } {
+/// One sweep pass over currently queued dirty handles.
+priv fn sweep_dirty_pass(mut s: Server, mut poll: std.sys.Poller, now: u64, closing_timeout_ms: u64) -> u64 needs { std.sys.Poll, std.sys.Net } {
     let removed: u64 = 0
-    let total = s.socks.len()
-    for _ in 0..total {
-        let .Some(sock) = take_first_sock(mut s) else { break }
-        if !has(s.broker, sock.handle) {
-            // Taken over by a newer connection with the same client id.
+    loop {
+        let popped = s.dirty_q.try_pop()
+        let .Some(handle) = popped else { break }
+        let taken = remove_sock(mut s, handle)
+        let .Some(sock) = taken else { continue }
+        sock.dirty = false
+        if !has(s.broker, handle) {
+            // Taken over by a newer connection with the same client id (or removed by tick).
             let Sock { raw, fd, .. } = move sock
             deregister(mut poll, raw)
             std.sys.Net.close_quiet(move fd)
             removed += 1
             continue
         }
-        let closing = is_closing(s.broker, sock.handle)
+        let closing = is_closing(s.broker, handle)
         if closing && sock.closing_since == 0 {
             sock.closing_since = now
+            s.closing.push(handle)
         }
-        match try_send(mut s, mut sock, now) {
+        let sent: Sent = if sock.pending.is_empty() && !has_outbox(s.broker, handle) {
+            .Done
+        } else {
+            try_send(mut s, mut sock, now)
+        }
+        match sent {
             .Failed => {
                 close_sock(mut s, mut poll, move sock, now)
                 removed += 1
             },
             .Blocked => {
                 if closing && closing_expired(sock.closing_since, now, closing_timeout_ms) {
-                    // Peer never drained the closing outbox: force close to free slot and FD.
                     close_sock(mut s, mut poll, move sock, now)
                     removed += 1
                     continue
                 }
-                // Wait for writable; while closing or backpressured we do not read any more.
                 let readable = should_read(s.broker, sock.handle)
                 let want: PollWant = if closing {
                     .Closing
@@ -351,9 +436,9 @@ priv fn sweep_once(mut s: Server, mut poll: std.sys.Poller, now: u64, closing_ti
                 } else {
                     .Sending
                 }
-                let interest = interest_of(want_interest(want))
-                if watch_token(mut poll, sock.raw, sock.handle, interest) {
-                    s.socks.push(move sock)
+                let mask = want_interest(want)
+                if set_interest(mut poll, mut sock, mask) {
+                    put_sock(mut s, move sock)
                 } else {
                     close_sock(mut s, mut poll, move sock, now)
                     removed += 1
@@ -366,9 +451,9 @@ priv fn sweep_once(mut s: Server, mut poll: std.sys.Poller, now: u64, closing_ti
                 } else {
                     let readable = should_read(s.broker, sock.handle)
                     let want: PollWant = if !readable { .Paused } else { .Idle }
-                    let interest = interest_of(want_interest(want))
-                    if watch_token(mut poll, sock.raw, sock.handle, interest) {
-                        s.socks.push(move sock)
+                    let mask = want_interest(want)
+                    if set_interest(mut poll, mut sock, mask) {
+                        put_sock(mut s, move sock)
                     } else {
                         close_sock(mut s, mut poll, move sock, now)
                         removed += 1
@@ -380,13 +465,75 @@ priv fn sweep_once(mut s: Server, mut poll: std.sys.Poller, now: u64, closing_ti
     removed
 }
 
-priv fn server_closing_deadline(s: Server, timeout_ms: u64) -> u64 {
-    let best: u64 = NO_DEADLINE
-    let items = s.socks.view_of()
-    for i in 0..items.len() {
-        best = closing_deadline_after(best, items[i].closing_since, timeout_ms)
+/// Updates poll interest only when the wanted bitmask changes; registers on failure.
+priv fn set_interest(mut poll: std.sys.Poller, mut sock: Sock, mask: u8) -> bool needs { std.sys.Poll } {
+    if sock.interest == mask {
+        return true
     }
+    if watch_token(mut poll, sock.raw, sock.handle, interest_of(mask)) {
+        sock.interest = mask
+        true
+    } else {
+        false
+    }
+}
+
+/// Earliest closing deadline among tracked closing sockets; drops stale entries.
+priv fn server_closing_deadline(mut s: Server, timeout_ms: u64) -> u64 {
+    let keep: Vec<u64> = []
+    let best: u64 = NO_DEADLINE
+    for i in 0..s.closing.len() {
+        let h = s.closing[i]
+        let idx = sock_index(s, h)
+        if idx is .Some(ii) {
+            let .Some(j) = idx else { continue }
+            let since = s.socks[j].closing_since
+            if since == 0 {
+                continue
+            }
+            keep.push(h)
+            best = closing_deadline_after(best, since, timeout_ms)
+        }
+    }
+    s.closing = keep
     best
+}
+
+/// Force-closes closing sockets whose timeout expired.
+priv fn expire_closing(mut s: Server, mut poll: std.sys.Poller, now: u64, timeout_ms: u64) -> u64 needs { std.sys.Poll, std.sys.Net } {
+    let removed: u64 = 0
+    let old = std.mem.replace(mut s.closing, Vec.new())
+    for i in 0..old.len() {
+        let h = old[i]
+        let idx = sock_index(s, h)
+        if idx is .None {
+            continue
+        }
+        let .Some(j) = idx else { continue }
+        let since = s.socks[j].closing_since
+        if closing_expired(since, now, timeout_ms) {
+            if close_handle(mut s, mut poll, h, now) {
+                removed += 1
+            }
+        } else {
+            s.closing.push(h)
+        }
+    }
+    removed
+}
+
+/// Sweeps until no dirty handles or expired closings remain (closes may fan out wills).
+priv fn sweep_round(mut s: Server, mut poll: std.sys.Poller, now: u64, closing_timeout_ms: u64) needs { std.sys.Poll, std.sys.Net } {
+    drain_kernel_dirty(mut s)
+    loop {
+        let _ = expire_closing(mut s, mut poll, now, closing_timeout_ms)
+        drain_kernel_dirty(mut s)
+        let _ = sweep_dirty_pass(mut s, mut poll, now, closing_timeout_ms)
+        drain_kernel_dirty(mut s)
+        if s.dirty_q.is_empty() {
+            break
+        }
+    }
 }
 
 /// Serves on `listener` from `poll` until SIGTERM (returns 0) or waiting fails (returns 1).
@@ -422,7 +569,7 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, closin
         let now = now_ms()
         let dl = deadline(mut s.broker)
         let work = has_work(s.broker)
-        let closing_dl = server_closing_deadline(s, closing_timeout_ms)
+        let closing_dl = server_closing_deadline(mut s, closing_timeout_ms)
         let timeout: Option<u64> = .Some(wait_timeout_ns(work, now, dl, closing_dl, SIGNAL_POLL_NS))
         let failed: Option<std.sys.IoError> = try {
             let _ = std.sys.Poll.wait(mut poll, mut ready, timeout)?
@@ -439,12 +586,7 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, closin
             }
             service(mut s.broker, now2)
             tick(mut s.broker, now2)
-            loop {
-                let removed = sweep_once(mut s, mut poll, now2, closing_timeout_ms)
-                if removed == 0 {
-                    break
-                }
-            }
+            sweep_round(mut s, mut poll, now2, closing_timeout_ms)
             .None
         } catch {
             err => .Some(err),
@@ -535,7 +677,7 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
         return 1
     }
     defer close_watcher(move watcher)
-    let s = Server { broker: broker, socks: Vec.new(), round: 0 }
+    let s = new_server(move broker)
     defer close_server(move s)
     let last_saved = export_state(s.broker)
     if !compact_journal_if_due(mut store, s.broker) {
@@ -554,7 +696,7 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
         let now = now_ms()
         let dl = deadline(mut s.broker)
         let work = has_work(s.broker)
-        let closing_dl = server_closing_deadline(s, closing_timeout_ms)
+        let closing_dl = server_closing_deadline(mut s, closing_timeout_ms)
         let timeout: Option<u64> = .Some(wait_timeout_ns(work, now, dl, closing_dl, SIGNAL_POLL_NS))
         let ready = Vec.with_capacity(std.sys.POLL_BATCH)
         let failed: Option<std.sys.IoError> = try {
@@ -596,12 +738,7 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
             break false
         }
         let now3 = now_ms()
-        loop {
-            let removed = sweep_once(mut s, mut poll, now3, closing_timeout_ms)
-            if removed == 0 {
-                break
-            }
-        }
+        sweep_round(mut s, mut poll, now3, closing_timeout_ms)
         // Closing/takeover during sweep may have changed persistent state or fanned out wills.
         let flushed2 = try {
             flush_if_changed(s.broker, mut store, mut last_saved)?
@@ -636,8 +773,6 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
     }
 }
 
-/// Listens on `listen` and serves; returns the process exit code.
-/// With an empty `data_dir` it is the memory-only server; otherwise durable persistence is on.
 pub fn serve(listen: std.sys.SocketAddr, limits: Limits, data_dir: str, closing_timeout_ms: u64, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
     let listen_text = std.sys.SocketAddr.text(listen)
     let listener_opt: Option<std.os.Fd> = try {

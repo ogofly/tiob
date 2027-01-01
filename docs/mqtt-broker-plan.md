@@ -161,10 +161,27 @@ main.blood                   示例入口
 - SIGTERM 在纯内存模式也优雅退出（退出码 0，停止监听）
 - 验收项：`tests/ops` 4 项（配置 listen/limits + 环境变量覆盖、0.0.0.0 监听与非法配置/坏 TIO_LISTEN/占用端口启动失败、closing 超时释放僵死连接槽位、内存模式 SIGTERM 退出 0）；回归 `verify-all.sh` 全绿
 
+### P6 规模优化与稳定性验证（完成）
+
+规模摸底发现两个真实问题（`tests/soak/scale_soak.py` 复现）：
+
+1. **连接/事件路径 O(N) 放大**：`server.blood` 每轮 `sweep_once` 遍历全部 socket 并逐个 `watch_token`（kevent modify），`on_client` 线性查找 sock，`server_closing_deadline` 每轮扫描全部 sock；`broker.blood` 的 `has_work()`/`service()` 每轮扫描全部 session；10k 顺序连接退化到 ~29 conn/s（单连接 ~35ms，O(N²)），10k 空闲连接下每事件成本不可接受
+2. **keepalive 定时器堆随流量无界增长**：`receive`/`service` 每次处理都调用 `schedule_keepalive` 压入新 TimerItem，旧项滞留堆中直到 keepalive 超时；60 线程 9k ops/s 持续 60s 时 RSS 从 2.8MB 涨到 47MB（随已处理报文数线性增长），高流量/长 keepalive 会内存与 CPU 双爆
+
+黑盒契约/验收（`tests/soak/scale_soak.py`，门禁 `scripts/verify-scale.sh`）：
+
+- **性能结构**：运行时改为 handle→sock 索引映射 + 仅处理脏/活跃 socket（内核通知 outbox 变化/关闭/移除/背压切换的 dirty handle），poll 兴趣仅在变化时 modify；closing 超时只跟踪 closing 集合无需每轮扫描全量；内核 `service`/`has_work` 用活跃工作队列（FIFO 公平轮转，语义与原 `WORK_PACKETS`/`REPLAY_BATCH` 公平推进一致），避免每轮全量扫描 session；keepalive 定时器堆大小应为 O(会话数)（Lazy 重排/原位更新均可），不随报文数增长
+- **连接规模**：`--conns 10000`（默认 max_sessions 调到 ≥10200）顺序握手完成时间应在数十秒内（目标 ≤15s，不是 O(N²) 的 350s），全部 CONNACK 0x00，broker RSS 合理（< 512MB），FD ≈ 基线 + N
+- **扇出**：10k 连接全部订阅同主题，publisher 发 `--fanout 10` 条 QoS0，每个订阅者按序收全 10 条（100k 次投递）
+- **清理**：全部 DISCONNECT 后 FD 回到基线 +2 内
+- **soak**：`--threads 60 --soak-seconds 60`（QoS1 自投递 + unsubscribe/resubscribe + clean=0 重连 + retained 更新）：无错误、broker 存活可服务、FD 稳定回基线、RSS 峰值 < 热身后 +32MB 且 <256MB（修复 keepalive 堆后不应随 ops 线性增长）；吞吐不低于修复前量级（记录基线）
+- **回归**：117+ 单测、`verify-all.sh`（含 60s fuzz、conformance 107、diff 88、limits/qos1/qos2/sessions/fairness、persistence 9、auth 8、ops 4、chaos/leak/clients/upstream）全绿；`tests/soak` 全绿；Linux Docker 实机复验通过
+- 记录 1k/10k 连接、扇出、soak 数据到 `docs/perf-baseline.md`；24h 长稳与多线程 recv/send 仍不作为本轮门禁（给出短时 soak 数据与评估结论）
+
 ### 后续（待做）
 
 - **P5b 运维（可选）**：结构化日志、`$SYS`/Prometheus 指标、部署产物（systemd/容器）
-- **P6 压测/长稳**：1k/10k 连接、24h 长稳、多线程 recv/send 评估
+- **P6 后续**：24h 长稳、多线程 recv/send（视规模数据决定）
 - **更后**：MQTT 5.0、WebSocket、桥接/集群、tio 应用层（thing/shadow/method/simple）
 
 ## 验证方式

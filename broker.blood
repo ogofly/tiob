@@ -187,6 +187,10 @@ pub struct Session {
     pub alive: bool,
     priv timer_token: u64,
     priv next_pid: u16,
+    /// True while this session has an entry in the kernel work queue.
+    priv work_queued: bool,
+    /// Unique per session-slot incarnation; stale work-queue entries fail this check.
+    priv work_gen: u64,
 }
 
 /// Subscription trie node; children are keyed by topic level in a SecureMap.
@@ -217,6 +221,12 @@ struct TimerItem {
     kind: u8,
     pid: u16,
     token: u64,
+}
+
+@derive(Copy)
+struct WorkItem {
+    slot: u64,
+    gen: u64,
 }
 
 @derive(Copy)
@@ -256,6 +266,12 @@ pub struct Broker {
     priv msg_free: Vec<u64>,
     priv timers: Vec<TimerItem>,
     priv next_timer_token: u64,
+    /// Active-session work queue (FIFO round-robin) for `service`/`has_work`.
+    priv work_queue: Vec<WorkItem>,
+    priv work_head: u64,
+    priv next_work_gen: u64,
+    /// Handles whose socket-visible state changed and need a runtime sweep.
+    priv dirty_handles: Vec<u64>,
 }
 
 priv enum Parsed {
@@ -332,6 +348,10 @@ pub fn Broker.new(limits: Limits, seed: [u8; 16]) -> Broker {
         msg_free: Vec.new(),
         timers: Vec.new(),
         next_timer_token: 0,
+        work_queue: Vec.new(),
+        work_head: 0,
+        next_work_gen: 0,
+        dirty_handles: Vec.new(),
     }
 }
 
@@ -378,6 +398,8 @@ priv fn empty_session() -> Session {
         alive: false,
         timer_token: 0,
         next_pid: 1,
+        work_queued: false,
+        work_gen: 0,
     }
 }
 
@@ -390,6 +412,15 @@ priv fn take_slot(mut b: Broker, slot: u64) -> Session {
 }
 
 priv fn put_slot(mut b: Broker, slot: u64, move s: Session) {
+    let handle = s.handle
+    let _old = std.mem.replace(mut b.sessions[slot], move s)
+    if handle != 0 {
+        b.dirty_handles.push(handle)
+    }
+}
+
+/// Like `put_slot` but without marking the handle dirty (runtime-driven outbox handoff).
+priv fn put_slot_quiet(mut b: Broker, slot: u64, move s: Session) {
     let _old = std.mem.replace(mut b.sessions[slot], move s)
 }
 
@@ -402,6 +433,8 @@ pub fn open(mut b: Broker, handle: u64, now: u64) -> bool {
     if b.live_sessions >= b.limits.max_sessions {
         return false
     }
+    b.next_work_gen += 1
+    let gen = b.next_work_gen
     let session = Session {
         handle: handle,
         client_id: "",
@@ -433,6 +466,8 @@ pub fn open(mut b: Broker, handle: u64, now: u64) -> bool {
         alive: true,
         timer_token: 0,
         next_pid: 1,
+        work_queued: false,
+        work_gen: gen,
     }
     let slot: u64 = 0
     let reused = b.free_slots.try_pop()
@@ -508,32 +543,78 @@ pub fn has_work_for(b: Broker, handle: u64) -> bool {
     replay_ready(b, s)
 }
 
+/// True when this session has buffered work the kernel can advance right now.
+priv fn session_has_work(b: Broker, s: Session) -> bool {
+    if s.closing || s.offline || s.backpressured || s.handle == 0 {
+        return false
+    }
+    if inbox_has_frame(s, b.limits.max_packet) {
+        return true
+    }
+    replay_ready(b, s)
+}
+
+/// Adds a session to the tail of the work queue if it still has work to do.
+priv fn enqueue_work(mut b: Broker, slot: u64) {
+    if slot >= b.sessions.len() || !b.sessions[slot].alive {
+        return
+    }
+    if b.sessions[slot].work_queued || !session_has_work(b, b.sessions[slot]) {
+        return
+    }
+    b.sessions[slot].work_queued = true
+    let gen = b.sessions[slot].work_gen
+    b.work_queue.push(WorkItem { slot: slot, gen: gen })
+}
+
+priv fn pop_work(mut b: Broker) -> Option<WorkItem> {
+    let len = b.work_queue.len()
+    if b.work_head >= len {
+        b.work_queue.clear()
+        b.work_head = 0
+        return .None
+    }
+    let item = b.work_queue[b.work_head]
+    b.work_head += 1
+    .Some(item)
+}
+
 /// True when any session has buffered work the kernel can advance now.
 pub fn has_work(b: Broker) -> bool {
-    let max_packet = b.limits.max_packet
-    for slot in 0..b.sessions.len() {
-        if !b.sessions[slot].alive || b.sessions[slot].offline || b.sessions[slot].closing {
+    let items = b.work_queue.view_of()
+    for i in b.work_head..items.len() {
+        let it = items[i]
+        if it.slot >= b.sessions.len() || !b.sessions[it.slot].alive {
             continue
         }
-        if b.sessions[slot].handle == 0 || b.sessions[slot].backpressured {
+        if b.sessions[it.slot].work_gen != it.gen || !b.sessions[it.slot].work_queued {
             continue
         }
-        if inbox_has_frame(b.sessions[slot], max_packet) || replay_ready(b, b.sessions[slot]) {
+        if session_has_work(b, b.sessions[it.slot]) {
             return true
         }
     }
     false
 }
 
-/// Advances every session by at most one bounded work chunk (64 packets and one retained
-/// replay batch), so backlogged sessions take turns across runtime poll rounds.
+/// Advances every queued session by at most one bounded work chunk (64 packets and one
+/// retained replay batch), round-robin so backlogged sessions take turns across poll rounds.
 pub fn service(mut b: Broker, now: u64) {
-    let total = b.sessions.len()
-    for slot in 0..total {
+    let pending = b.work_queue.len() - b.work_head
+    let processed: u64 = 0
+    while processed < pending {
+        let popped = pop_work(mut b)
+        let .Some(item) = popped else { break }
+        processed += 1
+        let slot = item.slot
         if slot >= b.sessions.len() || !b.sessions[slot].alive {
             continue
         }
-        if b.sessions[slot].offline || b.sessions[slot].closing || b.sessions[slot].handle == 0 {
+        if b.sessions[slot].work_gen != item.gen || !b.sessions[slot].work_queued {
+            continue
+        }
+        b.sessions[slot].work_queued = false
+        if !session_has_work(b, b.sessions[slot]) {
             continue
         }
         let s = take_slot(mut b, slot)
@@ -548,6 +629,15 @@ pub fn service(mut b: Broker, now: u64) {
             schedule_keepalive(mut b, mut s, slot)
         }
         put_slot(mut b, slot, move s)
+        enqueue_work(mut b, slot)
+    }
+    if b.work_head > 1024 && b.work_head * 2 > b.work_queue.len() {
+        let tail = b.work_queue.slice(b.work_head, b.work_queue.len())
+        b.work_queue = tail
+        b.work_head = 0
+    } else if b.work_head >= b.work_queue.len() {
+        b.work_queue.clear()
+        b.work_head = 0
     }
     clean_timers(mut b)
 }
@@ -569,7 +659,19 @@ pub fn receive(mut b: Broker, handle: u64, data: [u8], now: u64) {
     }
     schedule_keepalive(mut b, mut s, slot)
     put_slot(mut b, slot, move s)
+    enqueue_work(mut b, slot)
     clean_timers(mut b)
+}
+
+/// Handles changed since the runtime last swept; cleared on return.
+pub fn take_dirty_handles(mut b: Broker) -> Vec<u64> {
+    std.mem.replace(mut b.dirty_handles, Vec.new())
+}
+
+/// True when the session exists and has frames queued for the runtime.
+pub fn has_outbox(b: Broker, handle: u64) -> bool {
+    let .Some(slot) = find_slot(b, handle) else { return false }
+    slot < b.sessions.len() && b.sessions[slot].alive && !b.sessions[slot].outbox.is_empty()
 }
 
 /// The network connection is gone: clean=1 drops the session; clean=0 keeps it offline.
@@ -595,6 +697,9 @@ priv fn disconnect_slot(mut b: Broker, slot: u64, now: u64) {
             if b.live_sessions > 0 {
                 b.live_sessions -= 1
             }
+        }
+        if handle != 0 {
+            b.dirty_handles.push(handle)
         }
         s.handle = 0
         s.connected = false
@@ -701,6 +806,7 @@ priv fn remove_session_at(mut b: Broker, slot: u64) -> Option<Session> {
         return .None
     }
     let s = take_slot(mut b, slot)
+    let old_handle = s.handle
     let active = false
     let mapped_handle = b.by_handle.get_cloned(s.handle)
     if mapped_handle == .Some(slot) {
@@ -782,6 +888,9 @@ priv fn remove_session_at(mut b: Broker, slot: u64) -> Option<Session> {
         if b.live_sessions > 0 {
             b.live_sessions -= 1
         }
+        if old_handle != 0 {
+            b.dirty_handles.push(old_handle)
+        }
     }
     .Some(s)
 }
@@ -847,7 +956,7 @@ pub fn take_out(mut b: Broker, handle: u64) -> std.bytes.Bytes {
     s.inflight_out += moved
     s.inflight_qos1 += s.outbox_qos1
     s.outbox_qos1 = 0
-    put_slot(mut b, slot, move s)
+    put_slot_quiet(mut b, slot, move s)
     out
 }
 
@@ -874,6 +983,7 @@ pub fn wrote(mut b: Broker, handle: u64, n: u64, now: u64) {
     if b.sessions[slot].backpressured && pending <= outbox_low(b.limits) {
         b.sessions[slot].backpressured = false
     }
+    enqueue_work(mut b, slot)
 }
 
 // ---- outbox frames and message slab ----
@@ -1960,13 +2070,19 @@ priv fn heap_pop(mut h: Vec<TimerItem>) -> Option<TimerItem> {
     .Some(top)
 }
 
+/// Ensures an active keepalive timer entry exists; activity only refreshes `last_packet_at`
+/// in place, so the heap holds at most one keepalive entry per connected session.
 priv fn schedule_keepalive(mut b: Broker, mut s: Session, slot: u64) {
+    let due = keepalive_due(s)
+    if due == NO_DEADLINE {
+        return
+    }
+    if s.timer_token != 0 {
+        return
+    }
     b.next_timer_token += 1
     s.timer_token = b.next_timer_token
-    let due = keepalive_due(s)
-    if due != NO_DEADLINE {
-        heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: 0, pid: 0, token: s.timer_token })
-    }
+    heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: 0, pid: 0, token: s.timer_token })
 }
 
 priv fn timer_valid(b: Broker, item: TimerItem) -> bool {
@@ -1978,11 +2094,7 @@ priv fn timer_valid(b: Broker, item: TimerItem) -> bool {
         if !b.sessions[slot].connected || b.sessions[slot].offline || b.sessions[slot].closing {
             return false
         }
-        if b.sessions[slot].timer_token != item.token || b.sessions[slot].keepalive == 0 {
-            return false
-        }
-        let due = b.sessions[slot].last_packet_at + b.sessions[slot].keepalive.to_u64() * 1500
-        return due == item.due
+        return b.sessions[slot].timer_token == item.token && b.sessions[slot].keepalive != 0
     }
     if item.kind == 1 || item.kind == 3 || item.kind == 4 {
         if !b.sessions[slot].connected || b.sessions[slot].offline || b.sessions[slot].closing {
@@ -2016,17 +2128,56 @@ priv fn timer_valid(b: Broker, item: TimerItem) -> bool {
     false
 }
 
-priv fn clean_timers(mut b: Broker) {
+/// Drops invalid heap tops and rekeys a valid keepalive entry whose session was refreshed.
+priv fn normalize_top_timer(mut b: Broker) {
     loop {
         if b.timers.is_empty() {
             break
         }
         let item = b.timers.view_of()[0]
-        if timer_valid(b, item) {
-            break
+        if !timer_valid(b, item) {
+            let _gone = heap_pop(mut b.timers)
+            continue
         }
-        let _gone = heap_pop(mut b.timers)
+        if item.kind == 0 {
+            let slot = item.slot
+            let due = keepalive_due(b.sessions[slot])
+            if due != item.due {
+                let _gone = heap_pop(mut b.timers)
+                heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: 0, pid: 0, token: item.token })
+                continue
+            }
+        }
+        break
     }
+}
+
+/// Rebuilds the timer heap without stale entries when it outgrows the active-session bound.
+priv fn maybe_compact_timers(mut b: Broker) {
+    let active = b.live_sessions + b.offline_sessions
+    if b.timers.len() <= active * 4 + 64 {
+        return
+    }
+    let old = std.mem.replace(mut b.timers, Vec.new())
+    for i in 0..old.len() {
+        let item = old[i]
+        if !timer_valid(b, item) {
+            continue
+        }
+        if item.kind == 0 {
+            let slot = item.slot
+            let due = keepalive_due(b.sessions[slot])
+            heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: 0, pid: 0, token: item.token })
+        } else {
+            heap_push(mut b.timers, item)
+        }
+    }
+}
+
+priv fn clean_timers(mut b: Broker) {
+    normalize_top_timer(mut b)
+    maybe_compact_timers(mut b)
+    normalize_top_timer(mut b)
 }
 
 /// Earliest time `tick` must run; `NO_DEADLINE` when no timer is pending.
@@ -2102,6 +2253,7 @@ pub fn tick(mut b: Broker, now: u64) {
             let _ = remove_session_at(mut b, item.slot)
         }
     }
+    maybe_compact_timers(mut b)
 }
 
 /// Finds any live session (online or offline) mapped to `client_id`.
@@ -2174,6 +2326,9 @@ priv fn adopt_online(mut b: Broker, mut s: Session, slot: u64, old_slot: u64, no
         if b.live_sessions > 0 {
             b.live_sessions -= 1
         }
+    }
+    if old_handle != 0 {
+        b.dirty_handles.push(old_handle)
     }
     old.handle = 0
     old.connected = false
@@ -2985,6 +3140,8 @@ priv fn restore_session(mut b: Broker, move rs: RestoredSession, now: u64) {
     }
     let slot = b.sessions.len()
     let s = empty_session()
+    b.next_work_gen += 1
+    s.work_gen = b.next_work_gen
     let since = if rs.offline { rs.offline_since } else { now }
     s.client_id = rs.client_id
     s.owner = rs.owner
@@ -7248,4 +7405,58 @@ test "persistence restored expiry accounts for elapsed downtime and removes sess
     let want = std.bytes.Bytes.new()
     push_connack(mut want, false, 0)
     assert connack.view_of().eq(want.view_of())
+}
+
+test "dirty handles mark output, takeover, timeout and persistent close" {
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    assert take_dirty_handles(mut b).is_empty()
+    receive(mut b, 1, connect_pkt("d1"), 0)
+    assert take_dirty_handles(mut b).contains(1)
+    let _ = take_out(mut b, 1)
+    assert take_dirty_handles(mut b).is_empty()
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_pkt("d1"), 0)
+    assert !has(b, 1) && has(b, 2)
+    let d = take_dirty_handles(mut b)
+    assert d.contains(1) && d.contains(2)
+
+    let c = new_broker()
+    assert open(mut c, 3, 0)
+    receive(mut c, 3, connect_ka_pkt("ka", 10), 0)
+    let _ = take_dirty_handles(mut c)
+    tick(mut c, 15000)
+    assert !has(c, 3) && take_dirty_handles(mut c).contains(3)
+
+    let p = new_broker()
+    open_persistent(mut p, 4, "pers", 0)
+    let _ = drain_out(mut p, 4)
+    let _ = take_dirty_handles(mut p)
+    closed(mut p, 4, 10)
+    assert take_dirty_handles(mut p).contains(4)
+}
+
+test "keepalive heap stays bounded behind earlier timers and rekeys lazily" {
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_ka_pkt("a", 10), 0)
+    let _ = drain_out(mut b, 1)
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_ka_pkt("b", 5), 0)
+    let _ = drain_out(mut b, 2)
+    assert deadline(mut b) == 7500
+    for i in 1..=50 {
+        receive(mut b, 1, b"\xc0\x00", i * 100)
+        let _ = drain_out(mut b, 1)
+    }
+    // a's single stale-due entry stays buried behind b's earlier deadline.
+    assert b.timers.len() == 2
+    assert deadline(mut b) == 7500
+    tick(mut b, 7500)
+    assert !has(b, 2) && has(b, 1)
+    assert deadline(mut b) == 5000 + 15000
+    tick(mut b, 19999)
+    assert has(b, 1)
+    tick(mut b, 20000)
+    assert !has(b, 1) && deadline(mut b) == NO_DEADLINE
 }
