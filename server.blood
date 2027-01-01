@@ -3,6 +3,12 @@ namespace tio
 
 /// Poll token of the listening socket; client tokens are their handle (raw fd + 1).
 pub const LISTENER_TOKEN: u64 = 9223372036854775808
+/// Poll token of the optional metrics HTTP listening socket.
+pub const METRICS_LISTENER_TOKEN: u64 = 4611686018427387904
+/// Poll tokens for metrics HTTP connections start here and increase (all < LISTENER_TOKEN).
+pub const HTTP_TOKEN_BASE: u64 = 4611686018427387905
+/// Maximum bytes buffered while waiting for a complete HTTP request header.
+pub const HTTP_MAX_REQUEST: u64 = 8192
 
 /// Per-connection read allowance per poll round and per socket read chunk.
 pub const READ_BUDGET_PER_ROUND: u64 = 65536
@@ -97,6 +103,17 @@ struct Sock {
     dirty: bool
 }
 
+/// One non-blocking metrics HTTP connection (kept separate from MQTT `socks`).
+struct HttpConn {
+    token: u64
+    raw: i32
+    fd: std.os.Fd
+    in_buf: std.bytes.Bytes
+    out_buf: std.bytes.Bytes
+    out_sent: u64
+    writing: bool
+}
+
 struct Server {
     broker: Broker
     socks: Vec<Sock>
@@ -109,6 +126,15 @@ struct Server {
     /// Reusable receive buffer.
     rx: std.bytes.Bytes
     round: u64
+    /// Optional metrics HTTP listener (owned here, closed with the server).
+    metrics_fd: Option<std.os.Fd>
+    http_conns: Vec<HttpConn>
+    next_http_token: u64
+    /// MQTT socket byte totals for metrics (HTTP bytes excluded).
+    bytes_received: u64
+    bytes_sent: u64
+    started_ms: u64
+    log_level: u8
 }
 
 /// What one socket call did.
@@ -147,6 +173,13 @@ priv fn new_server(move broker: Broker) -> Server {
         closing: Vec.new(),
         rx: std.bytes.Bytes.with_capacity(READ_CHUNK),
         round: 0,
+        metrics_fd: .None,
+        http_conns: Vec.new(),
+        next_http_token: HTTP_TOKEN_BASE,
+        bytes_received: 0,
+        bytes_sent: 0,
+        started_ms: 0,
+        log_level: LOG_INFO,
     }
 }
 
@@ -289,6 +322,7 @@ priv fn try_send(mut s: Server, mut sock: Sock, now: u64) -> Sent needs { std.sy
         match write_some(sock.fd, sock.pending, 0) {
             .Moved(n) => {
                 sock.pending.consume(n)
+                s.bytes_sent += n
                 wrote(mut s.broker, sock.handle, n, now)
             },
             .Blocked => return .Blocked,
@@ -330,7 +364,7 @@ priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd,
 
 /// Handles one poll event for client `handle`: reads at most the round allowance once (unless
 /// paused by outbox backpressure or holding kernel buffered work); sending happens in the sweep.
-priv fn on_client(mut s: Server, mut poll: std.sys.Poller, handle: u64, writable: bool, dead: bool, now: u64, round: u64) needs { std.sys.Poll, std.sys.Net } {
+priv fn on_client(mut s: Server, mut poll: std.sys.Poller, handle: u64, writable: bool, dead: bool, error_ev: bool, now: u64, round: u64) needs { std.sys.Poll, std.sys.Net } {
     let idx_opt = sock_index(s, handle)
     if idx_opt is .None {
         return
@@ -338,6 +372,8 @@ priv fn on_client(mut s: Server, mut poll: std.sys.Poller, handle: u64, writable
     if dead {
         let taken = remove_sock(mut s, handle)
         let .Some(sock) = taken else { return }
+        let dead_reason = if error_ev { DISCONNECT_ERROR } else { DISCONNECT_EOF }
+        set_disconnect_reason(mut s.broker, handle, dead_reason)
         // Peer closed or errored: drain bytes that arrived before EOF so in-flight packets are not lost.
         loop {
             let allowed = read_allowance(sock.read_used)
@@ -348,6 +384,7 @@ priv fn on_client(mut s: Server, mut poll: std.sys.Poller, handle: u64, writable
             match read_some(sock.fd, mut s.rx, allowed) {
                 .Moved(n) => {
                     sock.read_used += n
+                    s.bytes_received += n
                     receive(mut s.broker, handle, s.rx.view_of(), now)
                 },
                 _ => break,
@@ -378,13 +415,19 @@ priv fn on_client(mut s: Server, mut poll: std.sys.Poller, handle: u64, writable
     match read_some(sock.fd, mut s.rx, allowed) {
         .Moved(n) => {
             sock.read_used += n
+            s.bytes_received += n
             receive(mut s.broker, handle, s.rx.view_of(), now)
             put_sock(mut s, move sock)
         },
         .Blocked => {
             put_sock(mut s, move sock)
         },
-        _ => {
+        .Ended => {
+            set_disconnect_reason(mut s.broker, handle, DISCONNECT_EOF)
+            close_sock(mut s, mut poll, move sock, now)
+        },
+        .Failed => {
+            set_disconnect_reason(mut s.broker, handle, DISCONNECT_ERROR)
             close_sock(mut s, mut poll, move sock, now)
         },
     }
@@ -419,11 +462,13 @@ priv fn sweep_dirty_pass(mut s: Server, mut poll: std.sys.Poller, now: u64, clos
         }
         match sent {
             .Failed => {
+                set_disconnect_reason(mut s.broker, sock.handle, DISCONNECT_ERROR)
                 close_sock(mut s, mut poll, move sock, now)
                 removed += 1
             },
             .Blocked => {
                 if closing && closing_expired(sock.closing_since, now, closing_timeout_ms) {
+                    set_disconnect_reason(mut s.broker, sock.handle, DISCONNECT_CLOSING_TIMEOUT)
                     close_sock(mut s, mut poll, move sock, now)
                     removed += 1
                     continue
@@ -512,6 +557,7 @@ priv fn expire_closing(mut s: Server, mut poll: std.sys.Poller, now: u64, timeou
         let .Some(j) = idx else { continue }
         let since = s.socks[j].closing_since
         if closing_expired(since, now, timeout_ms) {
+            set_disconnect_reason(mut s.broker, h, DISCONNECT_CLOSING_TIMEOUT)
             if close_handle(mut s, mut poll, h, now) {
                 removed += 1
             }
@@ -536,13 +582,253 @@ priv fn sweep_round(mut s: Server, mut poll: std.sys.Poller, now: u64, closing_t
     }
 }
 
+priv fn level_name(level: u8) -> str {
+    if level == LOG_DEBUG {
+        "debug"
+    } else if level == LOG_INFO {
+        "info"
+    } else if level == LOG_WARN {
+        "warn"
+    } else {
+        "error"
+    }
+}
+
+priv fn print_log_line(ts: u64, level: u8, name: str, fields: str) needs { std.sys.Stdio } {
+    let lvl = level_name(level)
+    if fields.is_empty() {
+        std.sys.Stdio.eprintln("ts=${ts} level=${lvl} event=${name}")
+    } else {
+        std.sys.Stdio.eprintln("ts=${ts} level=${lvl} event=${name} ${fields}")
+    }
+}
+
+/// Prints kernel log events accumulated this round, filtered by the configured minimum level.
+priv fn drain_logs(mut s: Server) needs { std.sys.Stdio, std.sys.Clock } {
+    let evs = take_events(mut s.broker)
+    if evs.is_empty() {
+        return
+    }
+    let ts = now_ms()
+    for i in 0..evs.len() {
+        let ev = evs[i]
+        if ev.level < s.log_level {
+            continue
+        }
+        print_log_line(ts, ev.level, ev.name, ev.fields)
+    }
+}
+
+priv fn metrics_text(s: Server, now: u64) -> str {
+    let st = stats(s.broker)
+    let up_ms = if now >= s.started_ms { now - s.started_ms } else { 0 }
+    let up_sec = up_ms / 1000
+    let lines: Vec<str> = []
+    lines.push("tio_uptime_seconds ${up_sec}")
+    lines.push("tio_connections_total ${st.connections_total}")
+    lines.push("tio_connections_connected ${st.connections_connected}")
+    lines.push("tio_sessions_offline ${st.sessions_offline}")
+    lines.push("tio_subscriptions ${st.subscriptions}")
+    lines.push("tio_retained_messages ${st.retained_messages}")
+    lines.push("tio_retained_bytes ${st.retained_bytes}")
+    lines.push("tio_stored_bytes ${st.stored_bytes}")
+    lines.push("tio_messages_received_total ${st.messages_received_total}")
+    lines.push("tio_messages_sent_total ${st.messages_sent_total}")
+    lines.push("tio_bytes_received_total ${s.bytes_received}")
+    lines.push("tio_bytes_sent_total ${s.bytes_sent}")
+    std.text.join(lines, "\n")
+}
+
+priv fn close_http_conn(mut poll: std.sys.Poller, move hc: HttpConn) needs { std.sys.Poll, std.sys.Net } {
+    let HttpConn { raw, fd, .. } = move hc
+    deregister(mut poll, raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn http_index(s: Server, token: u64) -> Option<u64> {
+    for i in 0..s.http_conns.len() {
+        if s.http_conns[i].token == token {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn take_http(mut s: Server, token: u64) -> Option<HttpConn> {
+    let .Some(idx) = http_index(s, token) else { return .None }
+    let removed = try { .Some(s.http_conns.swap_remove(idx)?) } catch { std.NotFound {} => .None }
+    removed
+}
+
+priv fn flush_http(mut hc: HttpConn) -> bool needs { std.sys.Net } {
+    loop {
+        if hc.out_sent >= hc.out_buf.len() {
+            return true
+        }
+        match write_some(hc.fd, hc.out_buf, hc.out_sent) {
+            .Moved(n) => if n == 0 { return true } else { hc.out_sent += n },
+            .Blocked => return false,
+            _ => return true,
+        }
+    }
+}
+
+priv fn has_header_end(data: [u8]) -> bool {
+    if data.len() < 4 {
+        return false
+    }
+    let i: u64 = 3
+    while i < data.len() {
+        if data[i] == 10 && data[i - 1] == 13 && data[i - 2] == 10 && data[i - 3] == 13 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn wants_metrics(data: [u8]) -> bool {
+    let prefix = "GET /metrics HTTP/"
+    if data.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if data[i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn build_http_response(ok: bool, body: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if ok {
+        out.push_str("HTTP/1.1 200 OK\r\n")
+        out.push_str("Content-Type: text/plain; version=0.0.4\r\n")
+    } else {
+        out.push_str("HTTP/1.1 404 Not Found\r\n")
+        out.push_str("Content-Type: text/plain\r\n")
+    }
+    let cl = "Content-Length: ${body.len()}\r\n"
+    out.push_str(cl)
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_str(body)
+    out
+}
+
+priv fn accept_all_http(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let next: Option<std.os.Fd> = match s.metrics_fd {
+            .Some(mfd) => try {
+                .Some(std.sys.Net.accept_nonblocking(mfd)?)
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => .None,
+            },
+            .None => .None,
+        }
+        let .Some(client) = next else { break }
+        let nonblocked = try {
+            std.sys.Net.set_nonblocking(client, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let raw = client.borrow().raw_fd()
+        let token = s.next_http_token
+        s.next_http_token += 1
+        if nonblocked && watch_token(mut poll, raw, token, std.sys.Interest.of(.Readable)) {
+            s.http_conns.push(HttpConn {
+                token: token,
+                raw: raw,
+                fd: move client,
+                in_buf: std.bytes.Bytes.with_capacity(1024),
+                out_buf: std.bytes.Bytes.new(),
+                out_sent: 0,
+                writing: false,
+            })
+        } else {
+            std.sys.Net.close_quiet(move client)
+        }
+    }
+}
+
+priv fn on_http_event(mut s: Server, mut poll: std.sys.Poller, token: u64, dead: bool, now: u64) needs { std.sys.Poll, std.sys.Net } {
+    let taken = take_http(mut s, token)
+    let .Some(hc) = taken else { return }
+    if dead {
+        close_http_conn(mut poll, move hc)
+        return
+    }
+    if hc.writing {
+        if flush_http(mut hc) {
+            close_http_conn(mut poll, move hc)
+        } else {
+            s.http_conns.push(move hc)
+        }
+        return
+    }
+    let room = HTTP_MAX_REQUEST - hc.in_buf.len()
+    if room > 0 {
+        match read_some(hc.fd, mut hc.in_buf, room) {
+            .Moved(_n) => {
+                if !has_header_end(hc.in_buf.view_of()) && hc.in_buf.len() < HTTP_MAX_REQUEST {
+                    s.http_conns.push(move hc)
+                    return
+                }
+            },
+            .Blocked => {
+                s.http_conns.push(move hc)
+                return
+            },
+            _ => {
+                close_http_conn(mut poll, move hc)
+                return
+            },
+        }
+    }
+    let ok = wants_metrics(hc.in_buf.view_of())
+    let body = if ok { metrics_text(s, now) } else { "not found" }
+    let resp = build_http_response(ok, body)
+    hc.in_buf.clear()
+    let old_out = std.mem.replace(mut hc.out_buf, resp)
+    let _ = old_out
+    hc.out_sent = 0
+    hc.writing = true
+    if flush_http(mut hc) {
+        close_http_conn(mut poll, move hc)
+    } else if watch_token(mut poll, hc.raw, hc.token, std.sys.Interest.of(.Writable)) {
+        s.http_conns.push(move hc)
+    } else {
+        close_http_conn(mut poll, move hc)
+    }
+}
+
+priv fn register_metrics_listener(mut s: Server, mut poll: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    let ok = true
+    match s.metrics_fd {
+        .Some(mfd) => {
+            if !watch_token(mut poll, mfd.borrow().raw_fd(), METRICS_LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+                ok = false
+            }
+        },
+        .None => (),
+    }
+    ok
+}
+
 /// Serves on `listener` from `poll` until SIGTERM (returns 0) or waiting fails (returns 1).
-pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, closing_timeout_ms: u64, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, closing_timeout_ms: u64, log_level: u8, move metrics_fd: Option<std.os.Fd>, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
     let started: Option<Server> = try { .Some(Server.new(limits)?) } catch { std.os.Errno { .. } => .None }
     let .Some(s) = started else {
+        close_fd_opt(move metrics_fd)
         std.sys.Stdio.eprintln("tio: server stopped with an I/O error")
         return 1
     }
+    let old_metrics = move s.metrics_fd
+    s.metrics_fd = metrics_fd
+    close_fd_opt(move old_metrics)
+    s.log_level = log_level
+    s.started_ms = now_ms()
     configure_policy(mut s.broker, move auth, move acl)
     defer close_server(move s)
     let watcher_opt: Option<std.sys.SignalWatcher> = try {
@@ -558,6 +844,10 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, closin
     let listener_raw = listener.borrow().raw_fd()
     if !watch_token(mut poll, listener_raw, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
         std.sys.Stdio.eprintln("tio: server stopped with an I/O error")
+        return 1
+    }
+    if !register_metrics_listener(mut s, mut poll) {
+        std.sys.Stdio.eprintln("tio: cannot register metrics listener")
         return 1
     }
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
@@ -578,15 +868,21 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, closin
             let round = s.round
             for i in 0..ready.len() {
                 let ev = ready[i]
-                if ev.token.raw == LISTENER_TOKEN {
+                let token = ev.token.raw
+                if token == LISTENER_TOKEN {
                     accept_all(mut s, mut poll, listener, now2, round)
+                } else if token == METRICS_LISTENER_TOKEN {
+                    accept_all_http(mut s, mut poll)
+                } else if token >= HTTP_TOKEN_BASE && token < LISTENER_TOKEN {
+                    on_http_event(mut s, mut poll, token, ev.hangup || ev.error, now2)
                 } else {
-                    on_client(mut s, mut poll, ev.token.raw, ev.writable, ev.hangup || ev.error, now2, round)
+                    on_client(mut s, mut poll, token, ev.writable, ev.hangup || ev.error, ev.error, now2, round)
                 }
             }
             service(mut s.broker, now2)
             tick(mut s.broker, now2)
             sweep_round(mut s, mut poll, now2, closing_timeout_ms)
+            drain_logs(mut s)
             .None
         } catch {
             err => .Some(err),
@@ -605,11 +901,19 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, closin
 }
 
 priv fn close_server(move s: Server) needs { std.sys.Net } {
-    let Server { socks, .. } = move s
+    let Server { socks, http_conns, metrics_fd, .. } = move s
     Vec.drain_with<Sock>(move socks, |move sock: Sock| {
         let Sock { fd, .. } = move sock
         std.sys.Net.close_quiet(move fd)
     })
+    Vec.drain_with<HttpConn>(move http_conns, |move hc: HttpConn| {
+        let HttpConn { fd, .. } = move hc
+        std.sys.Net.close_quiet(move fd)
+    })
+    match metrics_fd {
+        .Some(mfd) => std.sys.Net.close_quiet(move mfd),
+        .None => (),
+    }
 }
 
 const SIGNAL_POLL_NS: u64 = 100000000
@@ -638,9 +942,10 @@ priv fn compact_journal_if_due(mut store: Store, b: Broker) -> bool needs { std.
 
 /// Serves with durable persistence enabled (`data_dir` non-empty). Returns 0 on graceful
 /// SIGTERM shutdown (after snapshot compaction), 1 on any I/O or persistence failure.
-priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, data_dir: str, closing_timeout_ms: u64, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, data_dir: str, closing_timeout_ms: u64, log_level: u8, move metrics_fd: Option<std.os.Fd>, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
     let seed_opt: Option<[u8; 16]> = try { .Some(random_seed()?) } catch { std.os.Errno { .. } => .None }
     let .Some(seed) = seed_opt else {
+        close_fd_opt(move metrics_fd)
         std.sys.Stdio.eprintln("tio: persistence: no randomness for broker seed")
         return 1
     }
@@ -653,6 +958,7 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
         },
     }
     let .Some(opened) = opened else {
+        close_fd_opt(move metrics_fd)
         return 1
     }
     let (store, state) = opened
@@ -663,6 +969,7 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
         .None => .Some(Broker.new(limits, seed)),
     }
     let .Some(broker) = broker_opt else {
+        close_fd_opt(move metrics_fd)
         std.sys.Stdio.eprintln("tio: persistence: corrupt state record")
         return 1
     }
@@ -673,11 +980,17 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
         std.sys.IoError { .. } => .None,
     }
     let .Some(watcher) = watcher_opt else {
+        close_fd_opt(move metrics_fd)
         std.sys.Stdio.eprintln("tio: persistence: cannot watch SIGTERM")
         return 1
     }
     defer close_watcher(move watcher)
     let s = new_server(move broker)
+    let old_metrics = move s.metrics_fd
+    s.metrics_fd = metrics_fd
+    close_fd_opt(move old_metrics)
+    s.log_level = log_level
+    s.started_ms = now_ms()
     defer close_server(move s)
     let last_saved = export_state(s.broker)
     if !compact_journal_if_due(mut store, s.broker) {
@@ -686,6 +999,10 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
     let listener_raw = listener.borrow().raw_fd()
     if !watch_token(mut poll, listener_raw, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
         std.sys.Stdio.eprintln("tio: persistence: cannot register listener")
+        return 1
+    }
+    if !register_metrics_listener(mut s, mut poll) {
+        std.sys.Stdio.eprintln("tio: persistence: cannot register metrics listener")
         return 1
     }
     let graceful: bool = loop {
@@ -706,10 +1023,15 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
             let round = s.round
             for i in 0..ready.len() {
                 let ev = ready[i]
-                if ev.token.raw == LISTENER_TOKEN {
+                let token = ev.token.raw
+                if token == LISTENER_TOKEN {
                     accept_all(mut s, mut poll, listener, now2, round)
+                } else if token == METRICS_LISTENER_TOKEN {
+                    accept_all_http(mut s, mut poll)
+                } else if token >= HTTP_TOKEN_BASE && token < LISTENER_TOKEN {
+                    on_http_event(mut s, mut poll, token, ev.hangup || ev.error, now2)
                 } else {
-                    on_client(mut s, mut poll, ev.token.raw, ev.writable, ev.hangup || ev.error, now2, round)
+                    on_client(mut s, mut poll, token, ev.writable, ev.hangup || ev.error, ev.error, now2, round)
                 }
             }
             service(mut s.broker, now2)
@@ -739,6 +1061,7 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
         }
         let now3 = now_ms()
         sweep_round(mut s, mut poll, now3, closing_timeout_ms)
+        drain_logs(mut s)
         // Closing/takeover during sweep may have changed persistent state or fanned out wills.
         let flushed2 = try {
             flush_if_changed(s.broker, mut store, mut last_saved)?
@@ -773,14 +1096,49 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
     }
 }
 
-pub fn serve(listen: std.sys.SocketAddr, limits: Limits, data_dir: str, closing_timeout_ms: u64, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+priv fn close_fd_opt(move o: Option<std.os.Fd>) needs { std.sys.Net } {
+    match o {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+pub fn serve(listen: std.sys.SocketAddr, limits: Limits, data_dir: str, closing_timeout_ms: u64, log_level: u8, move metrics_listen: Option<std.sys.SocketAddr>, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
     let listen_text = std.sys.SocketAddr.text(listen)
+    let metrics_fd: Option<std.os.Fd> = match metrics_listen {
+        .None => .None,
+        .Some(addr) => {
+            let mtext = std.sys.SocketAddr.text(addr)
+            let mfd_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.listen(addr, std.sys.ListenOptions {})?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let .Some(mfd) = mfd_opt else {
+                std.sys.Stdio.eprintln("tio: cannot listen on metrics ${mtext}")
+                return 1
+            }
+            let mnonblocked = try {
+                std.sys.Net.set_nonblocking(mfd, true)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !mnonblocked {
+                std.sys.Net.close_quiet(move mfd)
+                std.sys.Stdio.eprintln("tio: cannot set metrics listener nonblocking")
+                return 1
+            }
+            .Some(mfd)
+        },
+    }
     let listener_opt: Option<std.os.Fd> = try {
         .Some(std.sys.Net.listen(listen, std.sys.ListenOptions {})?)
     } catch {
         std.sys.IoError { .. } => .None,
     }
     let .Some(listener) = listener_opt else {
+        close_fd_opt(move metrics_fd)
         std.sys.Stdio.eprintln("tio: cannot listen on ${listen_text}")
         return 1
     }
@@ -793,6 +1151,7 @@ pub fn serve(listen: std.sys.SocketAddr, limits: Limits, data_dir: str, closing_
     }
     if !nonblocked {
         std.sys.Net.close_quiet(move listener)
+        close_fd_opt(move metrics_fd)
         std.sys.Stdio.eprintln("tio: cannot set listener nonblocking")
         return 1
     }
@@ -803,14 +1162,18 @@ pub fn serve(listen: std.sys.SocketAddr, limits: Limits, data_dir: str, closing_
     }
     let .Some(queue) = poll_opt else {
         std.sys.Net.close_quiet(move listener)
+        close_fd_opt(move metrics_fd)
         std.sys.Stdio.eprintln("tio: cannot open poller")
         return 1
     }
     let q = queue
+    if LOG_INFO >= log_level {
+        print_log_line(now_ms(), LOG_INFO, "listen", "addr=${listen_text}")
+    }
     let code = if data_dir.is_empty() {
-        run(listener, mut q, limits, closing_timeout_ms, move auth, move acl)
+        run(listener, mut q, limits, closing_timeout_ms, log_level, move metrics_fd, move auth, move acl)
     } else {
-        run_persistent(listener, mut q, limits, data_dir, closing_timeout_ms, move auth, move acl)
+        run_persistent(listener, mut q, limits, data_dir, closing_timeout_ms, log_level, move metrics_fd, move auth, move acl)
     }
     std.sys.Poll.close(mut q) ?? ()
     std.sys.Net.close_quiet(move listener)

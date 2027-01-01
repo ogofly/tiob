@@ -16,6 +16,23 @@ pub struct Config {
     pub allow_anonymous: bool
     pub closing_timeout_ms: u64
     pub limits: Limits
+    pub log_level: u8
+    pub metrics_listen: Option<std.sys.SocketAddr>
+}
+
+/// Parses `TIO_LOG_LEVEL`: debug|info|warn|error.
+pub fn parse_log_level(text: str) -> u8 fails { ConfigError } {
+    if text == "debug" {
+        LOG_DEBUG
+    } else if text == "info" {
+        LOG_INFO
+    } else if text == "warn" {
+        LOG_WARN
+    } else if text == "error" {
+        LOG_ERROR
+    } else {
+        fail ConfigError { message: "invalid TIO_LOG_LEVEL: ${text}" }
+    }
 }
 
 /// Maximum config file size read at startup.
@@ -374,6 +391,18 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { ConfigE
     let acl_file = pick_str(file.acl_file, env_text("TIO_ACL_FILE"), "")
     let allow_anonymous = pick_bool(file.allow_anonymous, env_bool_opt("TIO_ALLOW_ANONYMOUS")?, false)
     let closing_timeout_ms = pick_u64(file.closing_timeout_ms, env_positive_opt("TIO_CLOSING_TIMEOUT_MS")?, DEFAULT_CLOSING_TIMEOUT_MS)
+    let log_level = match env_text("TIO_LOG_LEVEL") {
+        .None => LOG_INFO,
+        .Some(text) => parse_log_level(text)?,
+    }
+    let metrics_listen: Option<std.sys.SocketAddr> = match env_text("TIO_METRICS_LISTEN") {
+        .None => .None,
+        .Some(text) => .Some(try {
+            parse_listen(text)?
+        } catch {
+            ConfigError { .. } => fail ConfigError { message: "invalid TIO_METRICS_LISTEN: ${text}" },
+        }),
+    }
     Config {
         listen: final_listen,
         data_dir: data_dir,
@@ -382,6 +411,8 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { ConfigE
         allow_anonymous: allow_anonymous,
         closing_timeout_ms: closing_timeout_ms,
         limits: limits,
+        log_level: log_level,
+        metrics_listen: metrics_listen,
     }
 }
 
@@ -435,6 +466,18 @@ test "listen parsing accepts ipv4 and bracketed ipv6 literals" {
     let bad: Vec<str> = ["not-an-addr", "127.0.0.1", "127.0.0.1:0", "[::1]", "localhost:1883", "[nope]:1883"]
     for i in 0..bad.len() {
         let ok = try { let _a = parse_listen(bad[i])?; true } catch { ConfigError { .. } => false }
+        assert !ok
+    }
+}
+
+test "log level parsing accepts known names and rejects the rest" {
+    assert parse_log_level("debug")? == LOG_DEBUG
+    assert parse_log_level("info")? == LOG_INFO
+    assert parse_log_level("warn")? == LOG_WARN
+    assert parse_log_level("error")? == LOG_ERROR
+    let bad: Vec<str> = ["", "verbose", "INFO", "warning"]
+    for i in 0..bad.len() {
+        let ok = try { let _l = parse_log_level(bad[i])?; true } catch { ConfigError { .. } => false }
         assert !ok
     }
 }

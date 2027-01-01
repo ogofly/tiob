@@ -178,9 +178,41 @@ main.blood                   示例入口
 - **回归**：117+ 单测、`verify-all.sh`（含 60s fuzz、conformance 107、diff 88、limits/qos1/qos2/sessions/fairness、persistence 9、auth 8、ops 4、chaos/leak/clients/upstream）全绿；`tests/soak` 全绿；Linux Docker 实机复验通过
 - 记录 1k/10k 连接、扇出、soak 数据到 `docs/perf-baseline.md`；24h 长稳与多线程 recv/send 仍不作为本轮门禁（给出短时 soak 数据与评估结论）
 
+### P5b 可观测性：结构化日志与 Prometheus 指标（完成）
+
+黑盒契约（验收脚本 `tests/obs/obs_broker.py`，门禁 `scripts/verify-obs.sh`）：
+
+- **结构化日志**（stderr，logfmt 行 `ts=<unix_ms> level=<debug|info|warn|error> event=<name> key=value ...`；事件字段值不含换行，简单值直接输出）：
+  - `listen` info：`addr=<ip:port>`（启动监听时）
+  - `connect` info：`client_id=<id> username=<name|-> clean=<0|1> session_present=<0|1>`（CONNACK 0x00 成功握手，含 resume）
+  - `disconnect` info：`client_id=<id> reason=<clean|eof|keepalive|takeover|error|closing_timeout>`（clean=收到 DISCONNECT；eof=对端关闭/读写 EOF；keepalive=1.5× 超时；takeover=被同 client id 顶替；error=socket 读写出错；closing_timeout=closing 超时强制关闭；顶替时旧连接记 takeover，旧 socket 后续关闭不得重复记）
+  - `auth_fail` warn：`username=<name|-> reason=<bad_credentials|anonymous_denied>`
+  - `acl_deny` warn：`action=<publish|subscribe|will> user=<name|-> topic=<topic 或 filter>`
+  - `TIO_LOG_LEVEL` 选择最低输出级别（默认 `info`；`debug<info<warn<error`；非法值启动失败退出 1 打印 `tio: ...`）；级别过滤按上表 level（warn 保留 auth_fail/acl_deny，info 保留 connect/disconnect/listen）
+  - **绝不把密码或 CONNECT 凭据字节写入日志**（测试字符串扫描断言）；实现建议：纯内核产出事件记录队列（字符串/枚举），运行时每轮 drain 并格式化输出；事件不参与持久化、不随会话保存
+- **Prometheus 指标端点**：
+  - `TIO_METRICS_LISTEN=<ipv4>:<port>`（同 listen 语法；未设置/空=关闭；非法/端口占用启动失败退出 1；metrics socket 独立监听，不影响 MQTT listen）
+  - 非阻塞 HTTP（与 MQTT 同一 poll 循环，慢请求不得阻塞 MQTT 与其他 scrape）：`GET /metrics` → `200`，`Content-Type: text/plain; version=0.0.4`，`Content-Length`，`Connection: close` 后关闭；其他路径 `404`；支持请求分片到达（收到 `
+
+` 或缓冲到上限如 8KiB 即处理）；HTTP 侧慢客户端不影响 MQTT PING 与其他请求
+  - Prometheus 文本指标（允许 `# HELP`/`# TYPE` 注释；数值十进制；计数器重启归零不持久化）：
+    - `tio_uptime_seconds`（gauge，进程启动至今秒，浮点或整数）
+    - `tio_connections_total`（counter：成功完成 MQTT CONNECT 握手并回 CONNACK 0x00 的次数，含 clean=0 resume；未发 CONNECT 的探测连接/认证失败不计）
+    - `tio_connections_connected`（gauge：当前在线连接数）
+    - `tio_sessions_offline`（gauge：离线 clean=0 会话数）
+    - `tio_subscriptions`（gauge：在线+离线会话的订阅总数）
+    - `tio_retained_messages`、`tio_retained_bytes`（gauge：retained 条数、topic+payload 字节）
+    - `tio_stored_bytes`（gauge：内核 stored_bytes）
+    - `tio_messages_received_total`（counter：被接受处理的入站 PUBLISH 包数，ACL 拒绝的不计）
+    - `tio_messages_sent_total`（counter：出站 PUBLISH 投递数，按每个匹配订阅各计一次，含 retained 补发/遗嘱；不含控制包）
+    - `tio_bytes_received_total`、`tio_bytes_sent_total`（counter：MQTT 监听连接上读写字节数，不含 metrics HTTP）
+  - 验收场景：精确校验连接/订阅/retained（含字节）/消息收发/离线会话/重连计数增量；HTTP 404；慢 HTTP 分片请求时 MQTT 与另一 scrape 仍正常；非法/占用 metrics 地址启动失败
+- 验收项：`tests/obs` 3 项（结构化日志连接/断开原因含 keepalive 超时；认证/ACL 事件与级别过滤、无密码泄漏；Prometheus 指标增量与 HTTP 行为/非阻塞/错误启动）；回归 `verify-all.sh` 全绿
+- 限制写 README：日志格式无转义规范（含空格/换行的 client id/topic 会破坏字段解析，生产可后续加引号/JSON）；指标仅在主线程更新，重启归零；无直方图/延迟指标；metrics 端点无鉴权（应绑内网/本机）
+
 ### 后续（待做）
 
-- **P5b 运维（可选）**：结构化日志、`$SYS`/Prometheus 指标、部署产物（systemd/容器）
+- **P5b 后续**：部署产物（systemd/容器）、日志结构化 JSON/转义、延迟直方图、`$SYS` 主题（可选）
 - **P6 后续**：24h 长稳、多线程 recv/send（视规模数据决定）
 - **更后**：MQTT 5.0、WebSocket、桥接/集群、tio 应用层（thing/shadow/method/simple）
 

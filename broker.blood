@@ -22,6 +22,27 @@ pub const WORK_PACKETS: u64 = 64
 /// Retained replay batch: messages enqueued per batch before yielding to the runtime.
 pub const REPLAY_BATCH: u64 = 32
 
+/// Structured log levels: lower values are more verbose.
+pub const LOG_DEBUG: u8 = 0
+pub const LOG_INFO: u8 = 1
+pub const LOG_WARN: u8 = 2
+pub const LOG_ERROR: u8 = 3
+
+/// Disconnect reasons recorded for the `disconnect` log event.
+pub const DISCONNECT_CLEAN: u8 = 0
+pub const DISCONNECT_EOF: u8 = 1
+pub const DISCONNECT_KEEPALIVE: u8 = 2
+pub const DISCONNECT_TAKEOVER: u8 = 3
+pub const DISCONNECT_ERROR: u8 = 4
+pub const DISCONNECT_CLOSING_TIMEOUT: u8 = 5
+
+/// One structured log event produced by the pure kernel; the runtime stamps ts and filters.
+pub struct LogEvent {
+    pub level: u8,
+    pub name: str,
+    pub fields: str,
+}
+
 /// Kernel limits, set by the runtime at construction.
 pub struct Limits {
     pub max_packet: u64
@@ -184,6 +205,8 @@ pub struct Session {
     pub last_packet_at: u64,
     /// Kernel asks the runtime to close after flushing what is queued.
     pub closing: bool,
+    /// DISCONNECT_* reason reported if this connection disconnects.
+    pub close_reason: u8,
     pub alive: bool,
     priv timer_token: u64,
     priv next_pid: u16,
@@ -272,6 +295,25 @@ pub struct Broker {
     priv next_work_gen: u64,
     /// Handles whose socket-visible state changed and need a runtime sweep.
     priv dirty_handles: Vec<u64>,
+    /// Pending structured log events drained by the runtime each round.
+    priv events: Vec<LogEvent>,
+    /// Runtime counters (not persisted; reset on restart).
+    priv connections_total: u64,
+    priv messages_received_total: u64,
+    priv messages_sent_total: u64,
+}
+
+/// Snapshot of broker counters and gauges for the metrics endpoint.
+pub struct BrokerStats {
+    pub connections_total: u64,
+    pub connections_connected: u64,
+    pub sessions_offline: u64,
+    pub subscriptions: u64,
+    pub retained_messages: u64,
+    pub retained_bytes: u64,
+    pub stored_bytes: u64,
+    pub messages_received_total: u64,
+    pub messages_sent_total: u64,
 }
 
 priv enum Parsed {
@@ -352,6 +394,24 @@ pub fn Broker.new(limits: Limits, seed: [u8; 16]) -> Broker {
         work_head: 0,
         next_work_gen: 0,
         dirty_handles: Vec.new(),
+        events: Vec.new(),
+        connections_total: 0,
+        messages_received_total: 0,
+        messages_sent_total: 0,
+    }
+}
+
+pub fn stats(b: Broker) -> BrokerStats {
+    BrokerStats {
+        connections_total: b.connections_total,
+        connections_connected: b.live_sessions,
+        sessions_offline: b.offline_sessions,
+        subscriptions: b.sub_count,
+        retained_messages: b.ret_count,
+        retained_bytes: b.ret_bytes,
+        stored_bytes: b.stored,
+        messages_received_total: b.messages_received_total,
+        messages_sent_total: b.messages_sent_total,
     }
 }
 
@@ -364,6 +424,61 @@ pub fn configure_policy(mut b: Broker, move auth: AuthPolicy, move acl: AclPolic
 /// Total logical bytes accounted to clients, subscriptions, retained state and queued output.
 pub fn stored_bytes(b: Broker) -> u64 {
     b.stored
+}
+
+/// Upper bound on buffered kernel log events between runtime drains.
+priv const MAX_LOG_EVENTS: u64 = 65536
+
+priv fn push_event(mut b: Broker, level: u8, name: str, fields: str) {
+    if b.events.len() >= MAX_LOG_EVENTS {
+        return
+    }
+    b.events.push(LogEvent { level: level, name: name.clone(), fields: fields.clone() })
+}
+
+/// Drains events queued since the last call (the runtime prints them).
+pub fn take_events(mut b: Broker) -> Vec<LogEvent> {
+    std.mem.replace(mut b.events, Vec.new())
+}
+
+/// Sets the reason reported when this connection disconnects next.
+pub fn set_disconnect_reason(mut b: Broker, handle: u64, reason: u8) {
+    let .Some(slot) = find_slot(b, handle) else { return }
+    if slot < b.sessions.len() && b.sessions[slot].alive {
+        b.sessions[slot].close_reason = reason
+    }
+}
+
+priv fn user_field(user: str) -> str {
+    if user.is_empty() { "-" } else { user.clone() }
+}
+
+priv fn reason_name(r: u8) -> str {
+    if r == DISCONNECT_CLEAN {
+        "clean"
+    } else if r == DISCONNECT_EOF {
+        "eof"
+    } else if r == DISCONNECT_KEEPALIVE {
+        "keepalive"
+    } else if r == DISCONNECT_TAKEOVER {
+        "takeover"
+    } else if r == DISCONNECT_CLOSING_TIMEOUT {
+        "closing_timeout"
+    } else {
+        "error"
+    }
+}
+
+priv fn emit_disconnect(mut b: Broker, cid: str, reason: u8) {
+    let r = reason_name(reason)
+    push_event(mut b, LOG_INFO, "disconnect", "client_id=${cid} reason=${r}")
+}
+
+priv fn emit_connect(mut b: Broker, cid: str, owner: str, clean: bool, present: bool) {
+    let user = user_field(owner)
+    let c = if clean { "1" } else { "0" }
+    let sp = if present { "1" } else { "0" }
+    push_event(mut b, LOG_INFO, "connect", "client_id=${cid} username=${user} clean=${c} session_present=${sp}")
 }
 
 priv fn empty_session() -> Session {
@@ -395,6 +510,7 @@ priv fn empty_session() -> Session {
         keepalive: 0,
         last_packet_at: 0,
         closing: false,
+        close_reason: DISCONNECT_EOF,
         alive: false,
         timer_token: 0,
         next_pid: 1,
@@ -463,6 +579,7 @@ pub fn open(mut b: Broker, handle: u64, now: u64) -> bool {
         keepalive: 0,
         last_packet_at: now,
         closing: false,
+        close_reason: DISCONNECT_EOF,
         alive: true,
         timer_token: 0,
         next_pid: 1,
@@ -685,6 +802,12 @@ pub fn closed(mut b: Broker, handle: u64, now: u64) {
 priv fn disconnect_slot(mut b: Broker, slot: u64, now: u64) {
     if slot >= b.sessions.len() || !b.sessions[slot].alive {
         return
+    }
+    if b.sessions[slot].connected {
+        // Emitted once per connection; later removal/takeover of the same handle finds no map entry.
+        let cid = b.sessions[slot].client_id.clone()
+        let reason = b.sessions[slot].close_reason
+        emit_disconnect(mut b, cid, reason)
     }
     if b.sessions[slot].persistent && !b.sessions[slot].offline {
         let s = take_slot(mut b, slot)
@@ -1101,6 +1224,7 @@ priv fn emit_msg_checked(mut b: Broker, mut s: Session, msg_id: u64, retain: boo
     s.outbox.push(OutItem.Publish { msg: msg_id, retain: retain })
     s.outbox_len += flen
     b.stored += flen
+    b.messages_sent_total += 1
     let refs = b.messages[msg_id].refs
     b.messages[msg_id].refs = refs + 1
     cap(mut s, b.limits)
@@ -1196,6 +1320,7 @@ priv fn emit_qos(mut b: Broker, mut s: Session, slot: u64, msg_id: u64, retain: 
         return
     }
     b.stored += logical
+    b.messages_sent_total += 1
     let refs = b.messages[msg_id].refs
     b.messages[msg_id].refs = refs + 1
     if s.waiting.is_empty() && s.inflight.len() < b.limits.max_inflight {
@@ -1228,6 +1353,7 @@ priv fn emit_qos_offline(mut b: Broker, mut s: Session, msg_id: u64, retain: boo
         return
     }
     b.stored += logical
+    b.messages_sent_total += 1
     let refs = b.messages[msg_id].refs
     b.messages[msg_id].refs = refs + 1
     s.waiting.push(Waiting { msg: msg_id, retain: retain, logical: logical, qos: qos })
@@ -2209,6 +2335,9 @@ pub fn tick(mut b: Broker, now: u64) {
             continue
         }
         if item.kind == 0 {
+            if item.slot < b.sessions.len() && b.sessions[item.slot].alive {
+                b.sessions[item.slot].close_reason = DISCONNECT_KEEPALIVE
+            }
             disconnect_slot(mut b, item.slot, now)
         } else if item.kind == 1 || item.kind == 3 {
             let slot = item.slot
@@ -2317,6 +2446,10 @@ priv fn adopt_offline(mut b: Broker, mut s: Session, slot: u64, old_slot: u64) {
 /// control/QoS0 frames and connection handle, and moves the persistent state to `s`.
 priv fn adopt_online(mut b: Broker, mut s: Session, slot: u64, old_slot: u64, now: u64) {
     let old = take_slot(mut b, old_slot)
+    if old.connected {
+        let old_cid = old.client_id.clone()
+        emit_disconnect(mut b, old_cid, DISCONNECT_TAKEOVER)
+    }
     let will_opt: Option<Will> = std.mem.replace(mut old.will, .None)
     clear_connection_output(mut b, mut old)
     let old_handle = old.handle
@@ -2396,6 +2529,7 @@ priv fn process_inbox_budget(mut b: Broker, mut s: Session, slot: u64, now: u64,
                         done += 1
                     },
                     .Malformed => {
+                        s.close_reason = DISCONNECT_ERROR
                         s.closing = true
                         break
                     },
@@ -2403,6 +2537,7 @@ priv fn process_inbox_budget(mut b: Broker, mut s: Session, slot: u64, now: u64,
                         if !s.connected {
                             queue_connack(mut b, mut s, false, 1)
                         }
+                        s.close_reason = DISCONNECT_ERROR
                         s.closing = true
                         break
                     },
@@ -2420,19 +2555,31 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                 s.closing = true
                 return
             }
+            let username_log = match username {
+                .Some(name) => name.clone(),
+                .None => "-",
+            }
             let decision = authenticate(b.auth, move username, move password)
             if !decision.allowed {
+                let reason = if decision.code == 5 { "anonymous_denied" } else { "bad_credentials" }
+                push_event(mut b, LOG_WARN, "auth_fail", "username=${username_log} reason=${reason}")
                 queue_connack(mut b, mut s, false, decision.code)
                 s.closing = true
                 return
             }
             let owner = decision.username
             if b.acl.enabled {
+                let will_topic = match will {
+                    .Some(w) => w.topic.clone(),
+                    .None => "-",
+                }
                 let will_ok = match will {
                     .Some(w) => acl_allows_publish(b.acl, owner, w.topic),
                     .None => true,
                 }
                 if !will_ok {
+                    let u = user_field(owner)
+                    push_event(mut b, LOG_WARN, "acl_deny", "action=will user=${u} topic=${will_topic}")
                     queue_connack(mut b, mut s, false, 5)
                     s.closing = true
                     return
@@ -2484,6 +2631,10 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                     let removed = remove_session_at(mut b, eslot)
                     if removed is .Some(old) {
                         let .Some(os) = removed else { return }
+                        if os.connected {
+                            let old_cid = os.client_id.clone()
+                            emit_disconnect(mut b, old_cid, DISCONNECT_TAKEOVER)
+                        }
                         fire_will(mut b, move os, now)
                     }
                 }
@@ -2509,6 +2660,9 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                 b.by_client.insert(s.client_id.clone(), slot)
                 queue_connack(mut b, mut s, false, 0)
             }
+            let cid_log = s.client_id.clone()
+            emit_connect(mut b, cid_log, s.owner, clean, resumed)
+            b.connections_total += 1
         },
         .Publish { topic, payload, qos, retain, pkid } => {
             if !s.connected {
@@ -2516,9 +2670,13 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                 return
             }
             if b.acl.enabled && !acl_allows_publish(b.acl, s.owner, topic) {
+                let u = user_field(s.owner)
+                push_event(mut b, LOG_WARN, "acl_deny", "action=publish user=${u} topic=${topic}")
+                s.close_reason = DISCONNECT_ERROR
                 s.closing = true
                 return
             }
+            b.messages_received_total += 1
             if qos == 2 {
                 if find_pending_in(s, pkid).is_some() {
                     // Duplicate PUBLISH for a pending packet id: acknowledge only, never redeliver.
@@ -2574,6 +2732,8 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
             let accepted_qos: Vec<u8> = []
             for req in move filters {
                 if b.acl.enabled && !acl_allows_subscribe(b.acl, s.owner, req.filter) {
+                    let u = user_field(s.owner)
+                    push_event(mut b, LOG_WARN, "acl_deny", "action=subscribe user=${u} topic=${req.filter}")
                     codes.push(0x80)
                     continue
                 }
@@ -2763,6 +2923,7 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
         .Disconnect => {
             // A clean disconnect discards the will.
             s.will = .None
+            s.close_reason = DISCONNECT_CLEAN
             s.closing = true
         },
     }
@@ -7434,6 +7595,44 @@ test "dirty handles mark output, takeover, timeout and persistent close" {
     let _ = take_dirty_handles(mut p)
     closed(mut p, 4, 10)
     assert take_dirty_handles(mut p).contains(4)
+}
+
+test "structured log events and counters follow connect, publish and disconnect" {
+    let b = new_broker()
+    let _ = take_events(mut b)
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("log-sub"), 0)
+    let _ = drain_out(mut b, 1)
+    let ce = take_events(mut b)
+    assert ce.len() == 1 && ce[0].name == "connect" && ce[0].level == LOG_INFO
+    assert ce[0].fields.contains("client_id=log-sub") && ce[0].fields.contains("username=-")
+    assert ce[0].fields.contains("clean=1") && ce[0].fields.contains("session_present=0")
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_pkt("log-pub"), 0)
+    let _ = drain_out(mut b, 2)
+    let _ = take_events(mut b)
+    receive(mut b, 1, subscribe_pkt(1, "m/x", 0), 0)
+    let _ = drain_out(mut b, 1)
+    receive(mut b, 2, publish_pkt("m/x", "hello"), 0)
+    let _ = drain_out(mut b, 2)
+    let mout = drain_out(mut b, 1)
+    assert mout.view_of().eq(publish_pkt("m/x", "hello").view_of())
+    let st = stats(b)
+    assert st.connections_total == 2 && st.connections_connected == 2 && st.subscriptions == 1
+    assert st.messages_received_total == 1 && st.messages_sent_total == 1
+    receive(mut b, 1, b"\xe0\x00", 10)
+    closed(mut b, 1, 10)
+    let de = take_events(mut b)
+    assert de.len() == 1 && de[0].name == "disconnect" && de[0].fields.contains("client_id=log-sub")
+    assert de[0].fields.contains("reason=clean")
+    assert open(mut b, 3, 20)
+    receive(mut b, 3, connect_ka_pkt("log-ka", 1), 20)
+    let _ = drain_out(mut b, 3)
+    let _ = take_events(mut b)
+    tick(mut b, 1520)
+    let ke = take_events(mut b)
+    assert ke.len() == 1 && ke[0].name == "disconnect" && ke[0].fields.contains("reason=keepalive")
+    assert !has(b, 3)
 }
 
 test "keepalive heap stays bounded behind earlier timers and rekeys lazily" {
