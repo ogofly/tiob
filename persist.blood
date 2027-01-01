@@ -1,0 +1,149 @@
+/// Durable persistence runtime: data directory, journal appends, snapshot compaction.
+/// Pure state encoding lives in broker.blood; this file only does file IO and fsync.
+namespace tio
+
+/// Persistence startup/IO failure with a human-readable reason.
+pub struct PersistError {
+    pub message: str
+}
+
+/// Maximum snapshot/journal file size read at startup.
+pub const MAX_PERSIST_FILE: u64 = 268435456
+
+/// Online journal compaction threshold: after a successful flush pushes the journal to at least
+/// this many bytes, the runtime writes a snapshot and truncates the journal.
+pub const COMPACT_JOURNAL_BYTES: u64 = 1048576
+
+/// Open journal handle plus data directory paths and current journal size.
+pub struct Store {
+    journal_fd: std.os.Fd
+    snapshot_path: str
+    journal_len: u64
+}
+
+/// Current on-disk journal byte count tracked by the runtime.
+pub fn journal_bytes(st: Store) -> u64 {
+    st.journal_len
+}
+
+priv fn path_exists(path: str, message: str) -> bool needs { std.sys.Fs } fails { PersistError } {
+    let res: Option<bool> = try { .Some(std.sys.Fs.exists(path)?) } catch { std.sys.IoError { .. } => .None }
+    match res {
+        .Some(v) => v,
+        .None => fail PersistError { message: message.clone() },
+    }
+}
+
+priv fn read_file(path: str, message: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { PersistError } {
+    let res: Option<std.bytes.Bytes> = try { .Some(std.sys.Fs.read_regular_bounded(path, MAX_PERSIST_FILE)?) } catch { std.sys.IoError { .. } => .None }
+    match res {
+        .Some(b) => b,
+        .None => fail PersistError { message: message.clone() },
+    }
+}
+
+priv fn truncate_file(path: str, len: u64) -> () needs { std.sys.Fs } fails { PersistError } {
+    let res: Option<std.os.Fd> = try { .Some(std.sys.Fs.open_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWrite)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = res else {
+        fail PersistError { message: "cannot open journal for truncation" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let ok = try { std.sys.Fs.truncate(fd, len)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        fail PersistError { message: "cannot truncate journal" }
+    }
+    let synced = try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?; true } catch { std.sys.IoError { .. } => false }
+    if !synced {
+        fail PersistError { message: "cannot sync journal after truncation" }
+    }
+}
+
+/// Creates the data directory if needed, validates/loads snapshot + journal, truncates a torn
+/// journal tail, and opens the journal for append. Returns the store and the payload of the last
+/// valid durable state record (snapshot, overridden by the last valid journal frame).
+pub fn open_store(dir: str) -> (Store, Option<std.bytes.Bytes>) needs { std.sys.Fs } fails { PersistError } {
+    let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !made {
+        fail PersistError { message: "cannot create data directory" }
+    }
+    let snapshot_path = "${dir}/snapshot"
+    let journal_path = "${dir}/journal"
+    let state: Option<std.bytes.Bytes> = .None
+    let journal_len: u64 = 0
+    if path_exists(snapshot_path, "cannot access snapshot")? {
+        let raw = read_file(snapshot_path, "cannot read snapshot")?
+        match parse_snapshot_frame(raw.view_of()) {
+            .Some(payload) => state = .Some(payload),
+            .None => fail PersistError { message: "corrupt or invalid snapshot" },
+        }
+    }
+    if path_exists(journal_path, "cannot access journal")? {
+        let raw = read_file(journal_path, "cannot read journal")?
+        let scan = scan_journal_frames(raw.view_of())
+        if scan.has_payload {
+            state = .Some(scan.payload)
+        }
+        if scan.valid_end < raw.len() {
+            truncate_file(journal_path, scan.valid_end)?
+            journal_len = scan.valid_end
+        } else {
+            journal_len = raw.len()
+        }
+    }
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open_os(std.path.OsPath.from_str(journal_path), std.sys.OpenHow.Append)?)
+    } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = opened else {
+        fail PersistError { message: "cannot open journal" }
+    }
+    let store = Store { journal_fd: fd, snapshot_path: snapshot_path, journal_len: journal_len }
+    (store, state)
+}
+
+pub fn close_store(move st: Store) needs { std.sys.Fs } {
+    let Store { journal_fd, .. } = move st
+    std.sys.Fs.close_quiet(move journal_fd)
+}
+
+/// Appends one full-state journal frame, fsyncs it and advances the tracked journal size.
+pub fn append_frame(mut st: Store, payload: [u8]) -> () needs { std.sys.Fs } fails { PersistError } {
+    let frame = encode_journal_frame(payload)
+    let wrote = try { std.sys.Fs.write_all(st.journal_fd, frame.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        fail PersistError { message: "cannot append journal" }
+    }
+    let synced = try { std.sys.Fs.sync(st.journal_fd, std.os.SyncMode.Stable)?; true } catch { std.sys.IoError { .. } => false }
+    if !synced {
+        fail PersistError { message: "cannot fsync journal" }
+    }
+    st.journal_len += frame.len()
+}
+
+/// Writes a compact snapshot atomically+durably, then truncates the journal to zero.
+pub fn compact_store(mut st: Store, payload: [u8]) -> () needs { std.sys.Fs } fails { PersistError } {
+    let frame = encode_snapshot_frame(payload)
+    let wrote = try { std.sys.Fs.write_durable(st.snapshot_path, frame.view_of(), std.os.SyncMode.Stable)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        fail PersistError { message: "cannot write snapshot" }
+    }
+    let truncated = try { std.sys.Fs.truncate(st.journal_fd, 0)?; true } catch { std.sys.IoError { .. } => false }
+    if !truncated {
+        fail PersistError { message: "cannot truncate journal" }
+    }
+    let synced = try { std.sys.Fs.sync(st.journal_fd, std.os.SyncMode.Stable)?; true } catch { std.sys.IoError { .. } => false }
+    if !synced {
+        fail PersistError { message: "cannot fsync truncated journal" }
+    }
+    st.journal_len = 0
+}
+
+/// Persists `b` only if its durable state changed since the last flushed bytes.
+pub fn flush_if_changed(b: Broker, mut st: Store, mut last: std.bytes.Bytes) -> () needs { std.sys.Fs } fails { PersistError } {
+    let cur = export_state(b)
+    if cur.view_of().eq(last.view_of()) {
+        return
+    }
+    append_frame(mut st, cur.view_of())?
+    last.clear()
+    last.push_bytes(cur.view_of())
+}

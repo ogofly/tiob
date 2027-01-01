@@ -1,7 +1,7 @@
 # MQTT 3.1.1 Broker 计划（核心优先）
 
 > 范围：先把 MQTT 3.1.1 broker 核心做扎实——协议正确、状态机纯且可测、结构能长大。
-> 认证 / ACL / TLS / 持久化 / 运维 / 压测等外延后置（P3+）。
+> 认证 / ACL / 运维 / 压测等外延后置（P4+）；持久化 P3 进行中，认证与 ACL 契约已定。
 > 借 `ichor`（Blood 写的 MQTT 5.0 broker）的架构与验证方法，不用它的 MQTT 5 代码和测试。
 > 工具链：Blood 0.0.29，包名 `tio`。
 > 交付定位：可信内网/本机可用的 broker 库 + 示例二进制；未做认证/ACL/持久化前不宣称"生产可用"。
@@ -121,11 +121,49 @@ main.blood                   示例入口
 - [x] README 同步支持矩阵/已知限制/与 Mosquitto 差异；`docs/verification.md` 汇总
 - 出口：核心协议用例全绿、随机/变异测试无 crash/卡死、差分与限制有文档、验证脚本一键可跑（`scripts/verify-all.sh`）
 
-### 后置（本轮不做，接口留好）
+### P3 持久化与崩溃恢复（完成）
 
-- **P3 持久化**：内核产出变更 journal + 快照 + "先落盘再 ack"（照 ichor 决策 004）；retained/会话/inflight 恢复
-- **P4 认证 / ACL / TLS**：用户名密码（SCRAM-SHA-256 或 Argon2id 哈希存储）、ACL（拒绝重叠过滤器规则）、TLS 由代理终止
-- **P5 运维**：配置文件、结构化日志、`$SYS` 指标、优雅退出、部署产物
+黑盒契约（验收脚本 `tests/persistence/persistence_broker.py`，门禁 `scripts/verify-persistence.sh`）：
+
+- `TIO_DATA_DIR=<dir>` 开启持久化（目录不存在则创建；未设置或为空保持纯内存模式，行为不变）；数据目录包含追加写的 `journal` 与可选的 `snapshot`（原子 rename）；数据目录不可写/损坏必须启动失败并打印原因，不得静默空启动
+- 持久状态：retained（含存 QoS）、clean=0 会话（存在性、离线时间、订阅与授予 QoS、出站 QoS1/2 inflight 与等待队列、离线队列、入站 QoS2 pending）；`TIO_SESSION_EXPIRY_MS` 离线过期按墙上时间跨重启/停机生效
+- 先落盘再确认：任何 PUBACK / PUBREC / PUBCOMP / PUBREL（以及 CONNACK session_present、SUBACK 等改变持久状态的响应）在对应状态持久化（fsync）前不得发出；SIGKILL 后已确认状态零丢失
+- 恢复：启动读 snapshot + 重放 journal；journal 尾部撕裂/垃圾帧记为损坏尾部，忽略并截断（截断后新写入的记录在下次崩溃后仍可恢复）；snapshot 损坏则启动失败（非零退出）；文件有校验和/帧边界
+- 在线压缩：journal 达到阈值（1 MiB）时在落盘后、发 socket 前原子写 snapshot 并截断 journal（不在 SIGTERM 也能保持 journal 有界、启动可恢复）；SIGTERM 压缩逻辑相同
+- 优雅退出：SIGTERM 停 accept、flush、写 snapshot（compact）并截断 journal 后以退出码 0 结束；重启后 snapshot + 新 journal 继续可恢复
+- 恢复后重连：inflight 以 `DUP=1` 同 packet id 重传；AwaitPubcomp 只重发 PUBREL；离线队列 FIFO 投递；入站 QoS2 待 PUBREL 状态保留
+- 验收项：`tests/persistence` 9 项（retained/订阅重启、inflight/离线/入站+出站 QoS2 kill -9 恢复、确认即杀零丢失、journal 尾垃圾+snapshot 损坏拒绝、跨重启过期、SIGTERM snapshot 压缩、撕裂尾截断后新写入持久、kill -9 风暴已确认零丢失、在线压缩 journal 有界）；回归 `scripts/verify-all.sh` 全绿
+- 限制（需在 README 写明）：fsync 逐条/组提交策略与吞吐代价；磁盘占用上限/压缩频率；崩溃只保证已确认零丢失，不保证未确认消息送达
+
+### P4 认证与 ACL（验收先行，实现中）
+
+黑盒契约（验收脚本 `tests/auth/auth_acl_broker.py`，门禁 `scripts/verify-auth.sh`）：
+
+- `TIO_USERS_FILE=<path>`：`username:$pbkdf2-sha256$<iterations>$<salt_hex>$<hash_hex>`（PBKDF2-HMAC-SHA256，32 字节 dk，salt 十六进制，raw CONNECT password 字节）；`#` 注释/空行忽略；重复用户、格式错、迭代 0、非法十六进制、空用户名、文件缺失均启动失败并打印原因；未设置/为空则不启用认证层（保持匿名开放，兼容既有测试）
+- 认证：启用 users 文件时 CONNECT 必须带 username+password 且校验通过；缺失/未知用户/密码错 → CONNACK 0x04 或 0x05 后关闭连接；认证失败不得干扰同 ClientId 的现有连接/会话；`TIO_ALLOW_ANONYMOUS=1` 允许无凭据连接为匿名用户（受 ACL 约束），`0` 为启用 users 文件时的默认，其他值启动失败
+- clean=0 会话归属认证用户名：其他已认证用户用同 ClientId 连接（clean=0 或 clean=1）→ CONNACK 0x05；原主重连 `session_present=1`；重启后（P3）归属仍生效
+- `TIO_ACL_FILE=<path>`：`user <name>` 设定后续规则归属（首个 `user` 之前的规则归匿名用户），`topic [read|write|readwrite] <filter>`（默认 readwrite），`#` 注释/空行；未知指令/缺 filter/非法过滤器/空 `user`/多余字段/文件缺失均启动失败；用户无规则即拒绝全部（不回退匿名）
+- ACL 语义：publish 主题必须匹配该用户允许的 write 过滤器，拒绝时不投递不保留并关闭该连接（不发 ACK）；subscribe 请求过滤器必须被允许的 read 过滤器完全覆盖（按 MQTT 过滤器语义：`sensors/#` 覆盖字面 `sensors`、`sensors/room/temp`，`bob/+` 不覆盖 `bob/#`、`bob/a/b`），否则该过滤器 SUBACK 0x80（同一 SUBSCRIBE 可混合授权码）；遗嘱主题在 CONNECT 时按 write 校验，拒绝 → CONNACK 0x05 后关闭；retained 拒绝写不清除原值
+- TLS 仍按既定决策由前置代理终止（不在 broker 内做）；密码哈希只用加盐慢哈希（PBKDF2-SHA256，常量时间比较；迭代次数下限/上限在 README 写明）
+- 验收项：`tests/auth` 8 项（认证拒绝/成功、失败认证不扰动现有连接与会话、匿名开关与非法 env、ACL 订阅覆盖矩阵+混合 SUBACK、publish 拒绝关闭与用户隔离、遗嘱+retained ACL、非法 users/ACL 文件启动失败、会话归属跨持久化重启）；回归 `verify-all.sh` 全绿
+
+### P5a 配置、监听地址与僵死连接收尾（验收先行，待实现）
+
+黑盒契约（验收脚本 `tests/ops/ops_broker.py`，门禁 `scripts/verify-ops.sh`）：
+
+- `TIO_CONFIG=<path>` 读取 `key = value` 配置文件（整行 `#` 注释/空行忽略，key/value 两侧空白忽略）；未设置/为空用内置默认
+  - `listen = <ipv4|ipv6字面量>:<port>`（如 `127.0.0.1:1883`、`0.0.0.0:1883`、`[::1]:1883`）
+  - `data_dir`、`users_file`、`acl_file`、`allow_anonymous`、`closing_timeout_ms`
+  - 全部限制键：`max_packet`、`max_outbox`、`max_inbox`、`max_sessions`、`max_subscriptions`、`max_retained`、`max_retained_bytes`、`max_stored_bytes`、`max_inflight`、`retry_ms`、`max_queued_bytes`、`session_expiry_ms`、`max_offline_sessions`
+  - 未知键、无 `=`、空 key/value、非法整数/布尔/ listen/端口 0 或 >65535、文件缺失或不可读 → 启动失败（非零退出并打印原因）；监听端口被占用也失败并打印原因
+- 优先级：环境变量 > 配置文件 > 默认；空环境变量视为未设置（不覆盖配置）。`TIO_LISTEN` 覆盖 `listen`；`PORT` 只覆盖最终监听地址的端口部分；`TIO_DATA_DIR`/`TIO_USERS_FILE`/`TIO_ACL_FILE`/`TIO_ALLOW_ANONYMOUS`/`TIO_CLOSING_TIMEOUT_MS` 及既有 `TIO_MAX_*`/`TIO_RETRY_MS`/`TIO_SESSION_EXPIRY_MS` 覆盖对应配置键；无配置文件时保持只监听 `127.0.0.1:$PORT` 的既有行为
+- `closing_timeout_ms`（env `TIO_CLOSING_TIMEOUT_MS`，默认 ≥5000）：被内核标记为 closing（outbox 溢出）的连接若在此时限内无法把待发数据写完（对端不读），强制关闭并释放会话槽位与 FD，不等对端
+- SIGTERM 在纯内存模式也优雅退出（退出码 0，停止监听）
+- 验收项：`tests/ops` 4 项（配置 listen/limits + 环境变量覆盖、0.0.0.0 监听与非法配置/坏 TIO_LISTEN/占用端口启动失败、closing 超时释放僵死连接槽位、内存模式 SIGTERM 退出 0）；回归 `verify-all.sh` 全绿
+
+### 后续（待做）
+
+- **P5b 运维（可选）**：结构化日志、`$SYS`/Prometheus 指标、部署产物（systemd/容器）
 - **P6 压测/长稳**：1k/10k 连接、24h 长稳、多线程 recv/send 评估
 - **更后**：MQTT 5.0、WebSocket、桥接/集群、tio 应用层（thing/shadow/method/simple）
 
@@ -148,4 +186,4 @@ main.blood                   示例入口
 - 所有权：slab + 下标先做小原型（消息 slab + 订阅 trie）验证 Blood 下可行再铺开
 - 仅 macOS arm64 实机验证过；Linux 在 P2 必须实测
 - 单线程吞吐上限未知：P2 只摸底，不够再评估多线程收/发（状态仍单线程）
-- 范围控制：MQTT 5、认证、ACL、持久化、TLS 不在本轮；QoS 2 已纳入 P1e（避免暂缓产生的协议特例与差分 allowlist）
+- 范围控制：MQTT 5、认证、ACL、TLS 仍后置；持久化按 P3 黑盒契约实现（落盘在运行时层，内核保持纯数据；内核可输出/恢复可序列化状态与变更，不直接做文件 IO）；QoS 2 已纳入 P1e

@@ -76,8 +76,8 @@ pub fn limits_from_env() -> Limits needs { std.sys.Env } fails { BadEnv } {
     }
 }
 
-/// Serves MQTT on 127.0.0.1:$PORT; exits `1` when it stops.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
+/// Serves MQTT on 127.0.0.1:$PORT; with `TIO_DATA_DIR` non-empty enables durable persistence.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals } {
     let p = port()
     if p == 0 {
         std.sys.Stdio.eprintln("tio: PORT must be 1 to 65535")
@@ -91,12 +91,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
                 return 1
             },
         }
+        let data_dir = std.sys.Env.var("TIO_DATA_DIR") ?? ""
         std.sys.Stdio.eprintln("tio: mqtt listening on 127.0.0.1:${p}")
-        try {
-            serve(p.to_u16(), limits)?
-        } catch {
-            _ => std.sys.Stdio.eprintln("tio: server stopped with an I/O error")
-        }
-        1
+        serve(p.to_u16(), limits, data_dir)
     }
 }

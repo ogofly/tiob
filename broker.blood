@@ -2588,6 +2588,513 @@ priv fn remove_filter_and_grant(mut s: Session, x: str) -> bool {
     removed
 }
 
+// ---- P3 persistence: durable state export/import and framed records ----
+
+pub const STATE_VERSION: u8 = 1
+/// Frame magics written little-endian: "TIOJ" for journal records, "TIOS" for snapshots.
+pub const MAGIC_JOURNAL: u32 = 0x4A4F4954
+pub const MAGIC_SNAPSHOT: u32 = 0x534F4954
+pub const FRAME_HEADER_LEN: u64 = 20
+
+/// Result of walking a journal file: valid bytes end, whether a valid record was seen and the
+/// payload of the last valid record.
+pub struct FrameScan {
+    pub valid_end: u64
+    pub has_payload: bool
+    pub payload: std.bytes.Bytes
+}
+
+priv struct StateReader {
+    data: std.bytes.Bytes
+    pos: u64
+}
+
+priv struct RestoredMsg {
+    pid: u16
+    retain: bool
+    qos: u8
+    state: u8
+    topic: str
+    payload: Vec<u8>
+}
+
+priv struct RestoredSession {
+    client_id: str
+    offline: bool
+    offline_since: u64
+    next_pid: u16
+    filters: Vec<str>
+    grants: Vec<u8>
+    inflight: Vec<RestoredMsg>
+    waiting: Vec<RestoredMsg>
+    pending: Vec<RestoredMsg>
+}
+
+priv fn state_hash(len: u64, payload: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..8 {
+        let b = ((len >> (i * 8)) & 0xFF).to_u8()
+        h ^= b.to_u64()
+        h = h.wrapping_mul(0x100000001b3)
+    }
+    for i in 0..payload.len() {
+        h ^= payload[i].to_u64()
+        h = h.wrapping_mul(0x100000001b3)
+    }
+    h
+}
+
+priv fn load_u32_le(data: [u8], at: u64) -> Option<u32> {
+    if at > data.len() || 4 > data.len() - at {
+        return .None
+    }
+    let v: u32 = data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+    .Some(v)
+}
+
+priv fn load_u64_le(data: [u8], at: u64) -> Option<u64> {
+    if at > data.len() || 8 > data.len() - at {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..8 {
+        v |= data[at + i].to_u64() << (i * 8)
+    }
+    .Some(v)
+}
+
+fn encode_frame(magic: u32, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEADER_LEN + payload.len())
+    out.push_u32_le(magic)
+    out.push_u64_le(payload.len())
+    out.push_u64_le(state_hash(payload.len(), payload))
+    out.push_bytes(payload)
+    out
+}
+
+pub fn encode_journal_frame(payload: [u8]) -> std.bytes.Bytes {
+    encode_frame(MAGIC_JOURNAL, payload)
+}
+
+pub fn encode_snapshot_frame(payload: [u8]) -> std.bytes.Bytes {
+    encode_frame(MAGIC_SNAPSHOT, payload)
+}
+
+/// Parses a whole snapshot file: exactly one valid snapshot frame, nothing else.
+pub fn parse_snapshot_frame(data: [u8]) -> Option<std.bytes.Bytes> {
+    if data.len() < FRAME_HEADER_LEN {
+        return .None
+    }
+    let .Some(magic) = load_u32_le(data, 0) else { return .None }
+    if magic != MAGIC_SNAPSHOT {
+        return .None
+    }
+    let .Some(len) = load_u64_le(data, 4) else { return .None }
+    let .Some(hash) = load_u64_le(data, 12) else { return .None }
+    if len > data.len() - FRAME_HEADER_LEN {
+        return .None
+    }
+    if FRAME_HEADER_LEN + len != data.len() {
+        return .None
+    }
+    let body = data[FRAME_HEADER_LEN..data.len()]
+    if state_hash(len, body) != hash {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(body)
+    .Some(out)
+}
+
+/// Walks all complete, valid journal frames from the start; stops at the first invalid or
+/// incomplete frame and reports the end of the last good frame (the truncation point).
+pub fn scan_journal_frames(data: [u8]) -> FrameScan {
+    let payload = std.bytes.Bytes.new()
+    let valid_end: u64 = 0
+    let has_payload = false
+    let pos: u64 = 0
+    loop {
+        if pos >= data.len() {
+            break
+        }
+        if data.len() - pos < FRAME_HEADER_LEN {
+            break
+        }
+        let magic = load_u32_le(data, pos) ?? 0
+        if magic != MAGIC_JOURNAL {
+            break
+        }
+        let len = load_u64_le(data, pos + 4) ?? 0
+        let hash = load_u64_le(data, pos + 12) ?? 0
+        let avail = data.len() - pos - FRAME_HEADER_LEN
+        if len > avail {
+            break
+        }
+        let from = pos + FRAME_HEADER_LEN
+        let to = from + len
+        let body = data[from..to]
+        if state_hash(len, body) != hash {
+            break
+        }
+        payload.clear()
+        payload.push_bytes(body)
+        has_payload = true
+        valid_end = to
+        pos = to
+    }
+    FrameScan { valid_end: valid_end, has_payload: has_payload, payload: payload }
+}
+
+priv fn wr_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u64_le(s.len())
+    out.push_str(s)
+}
+
+priv fn wr_blob(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u64_le(data.len())
+    out.push_bytes(data)
+}
+
+/// Encodes all durable broker state (retained and clean=0 sessions) as one versioned record.
+pub fn export_state(b: Broker) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(STATE_VERSION)
+    let rpairs: Vec<(u64, u64)> = []
+    for i in 0..b.retained.len() {
+        if b.retained[i].alive {
+            rpairs.push((b.retained[i].seq, i))
+        }
+    }
+    rpairs.sort_by { x, y => x.0.cmp(y.0) }
+    out.push_u64_le(rpairs.len())
+    for i in 0..rpairs.len() {
+        let r = b.retained[rpairs[i].1]
+        wr_str(mut out, r.topic)
+        wr_blob(mut out, r.payload.view_of())
+        out.push_byte(r.qos)
+    }
+    let scount: u64 = 0
+    for slot in 0..b.sessions.len() {
+        if b.sessions[slot].alive && b.sessions[slot].persistent {
+            scount += 1
+        }
+    }
+    out.push_u64_le(scount)
+    for slot in 0..b.sessions.len() {
+        if !b.sessions[slot].alive || !b.sessions[slot].persistent {
+            continue
+        }
+        let s = b.sessions[slot]
+        wr_str(mut out, s.client_id)
+        out.push_byte(if s.offline { 1 } else { 0 })
+        out.push_u64_le(if s.offline { s.offline_since } else { 0 })
+        out.push_u16_le(s.next_pid)
+        out.push_u64_le(s.filters.len())
+        for i in 0..s.filters.len() {
+            wr_str(mut out, s.filters[i])
+            let g: u8 = if i < s.grants.len() { s.grants[i] } else { 0 }
+            out.push_byte(g)
+        }
+        out.push_u64_le(s.inflight.len())
+        for i in 0..s.inflight.len() {
+            let e = s.inflight[i]
+            let m = b.messages[e.msg]
+            out.push_u16_le(e.pid)
+            out.push_byte(if e.retain { 1 } else { 0 })
+            out.push_byte(e.qos)
+            out.push_byte(e.state)
+            wr_str(mut out, m.topic)
+            wr_blob(mut out, m.payload.view_of())
+        }
+        out.push_u64_le(s.waiting.len())
+        for i in 0..s.waiting.len() {
+            let w = s.waiting[i]
+            let m = b.messages[w.msg]
+            out.push_byte(if w.retain { 1 } else { 0 })
+            out.push_byte(w.qos)
+            wr_str(mut out, m.topic)
+            wr_blob(mut out, m.payload.view_of())
+        }
+        out.push_u64_le(s.pending_in.len())
+        for i in 0..s.pending_in.len() {
+            let p = s.pending_in[i]
+            let m = b.messages[p.msg]
+            out.push_u16_le(p.pid)
+            out.push_byte(if p.retain { 1 } else { 0 })
+            wr_str(mut out, m.topic)
+            wr_blob(mut out, m.payload.view_of())
+        }
+    }
+    out
+}
+
+priv fn rd_u8(mut r: StateReader) -> Option<u8> {
+    if r.pos >= r.data.len() {
+        return .None
+    }
+    let v = r.data.byte(r.pos)
+    r.pos += 1
+    .Some(v)
+}
+
+priv fn rd_u16(mut r: StateReader) -> Option<u16> {
+    let .Some(a) = rd_u8(mut r) else { return .None }
+    let .Some(b) = rd_u8(mut r) else { return .None }
+    .Some(a.to_u16() | (b.to_u16() << 8))
+}
+
+priv fn rd_u64(mut r: StateReader) -> Option<u64> {
+    let v: u64 = 0
+    for i in 0..8 {
+        let .Some(b) = rd_u8(mut r) else { return .None }
+        v |= b.to_u64() << (i * 8)
+    }
+    .Some(v)
+}
+
+priv fn rd_bool(mut r: StateReader) -> Option<bool> {
+    let .Some(b) = rd_u8(mut r) else { return .None }
+    if b == 0 {
+        .Some(false)
+    } else if b == 1 {
+        .Some(true)
+    } else {
+        .None
+    }
+}
+
+priv fn rd_blob(mut r: StateReader) -> Option<std.bytes.Bytes> {
+    let .Some(len) = rd_u64(mut r) else { return .None }
+    if r.pos > r.data.len() || len > r.data.len() - r.pos {
+        return .None
+    }
+    let at = r.pos
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(r.data.view_range(at, at + len))
+    r.pos = at + len
+    .Some(out)
+}
+
+priv fn rd_str(mut r: StateReader) -> Option<str> {
+    let .Some(blob) = rd_blob(mut r) else { return .None }
+    let text: Option<str> = try { blob.to_str()? }
+    match text {
+        .Some(s) => .Some(s),
+        .None => .None,
+    }
+}
+
+priv fn rd_payload(mut r: StateReader) -> Option<Vec<u8>> {
+    let .Some(blob) = rd_blob(mut r) else { return .None }
+    .Some(blob.into_vec())
+}
+
+priv fn read_restored_msg(mut r: StateReader, with_pid: bool, with_state: bool) -> Option<RestoredMsg> {
+    let pid: u16 = if with_pid {
+        let .Some(p) = rd_u16(mut r) else { return .None }
+        if p == 0 { return .None }
+        p
+    } else {
+        0
+    }
+    let .Some(retain) = rd_bool(mut r) else { return .None }
+    let qos: u8 = if with_state {
+        let .Some(q) = rd_u8(mut r) else { return .None }
+        if q != 1 && q != 2 { return .None }
+        q
+    } else {
+        0
+    }
+    let state: u8 = if with_state {
+        let .Some(st) = rd_u8(mut r) else { return .None }
+        if st > 2 { return .None }
+        st
+    } else {
+        0
+    }
+    let .Some(topic) = rd_str(mut r) else { return .None }
+    if topic.is_empty() { return .None }
+    let .Some(payload) = rd_payload(mut r) else { return .None }
+    .Some(RestoredMsg { pid: pid, retain: retain, qos: qos, state: state, topic: topic, payload: payload })
+}
+
+priv fn restore_session(mut b: Broker, move rs: RestoredSession, now: u64) {
+    if b.offline_sessions >= b.limits.max_offline_sessions {
+        return
+    }
+    let max_stored = b.limits.max_stored_bytes
+    let base = rs.client_id.len()
+    if base > max_stored || b.stored > max_stored - base {
+        return
+    }
+    let slot = b.sessions.len()
+    let s = empty_session()
+    let since = if rs.offline { rs.offline_since } else { now }
+    s.client_id = rs.client_id
+    s.persistent = true
+    s.offline = true
+    s.connected = false
+    s.handle = 0
+    s.alive = true
+    s.offline_since = since
+    s.next_pid = if rs.next_pid == 0 { 1 } else { rs.next_pid }
+    b.stored += base
+    for i in 0..rs.filters.len() {
+        let flen = rs.filters[i].len()
+        let grant: u8 = if i < rs.grants.len() { rs.grants[i] } else { 0 }
+        if b.sub_count >= b.limits.max_subscriptions {
+            continue
+        }
+        if flen > max_stored || b.stored > max_stored - flen {
+            continue
+        }
+        let f = rs.filters[i].clone()
+        sub_insert(mut b, slot, f, grant)
+        s.filters.push(f)
+        s.grants.push(grant)
+        b.sub_count += 1
+        b.stored += flen
+    }
+    for i in 0..rs.inflight.len() {
+        let m = rs.inflight[i]
+        let logical = publish_qos_frame_len(m.topic.len(), m.payload.len())
+        if logical > max_stored || b.stored > max_stored - logical {
+            continue
+        }
+        let msg = alloc_message(mut b, m.topic.clone(), m.payload.clone())
+        s.inflight.push(Inflight {
+            pid: m.pid,
+            msg: msg,
+            retain: m.retain,
+            logical: logical,
+            due: 0,
+            token: 0,
+            qos: m.qos,
+            state: m.state,
+        })
+        b.stored += logical
+    }
+    for i in 0..rs.waiting.len() {
+        let m = rs.waiting[i]
+        let logical = publish_qos_frame_len(m.topic.len(), m.payload.len())
+        if logical > max_stored || b.stored > max_stored - logical {
+            continue
+        }
+        let msg = alloc_message(mut b, m.topic.clone(), m.payload.clone())
+        s.waiting.push(Waiting { msg: msg, retain: m.retain, logical: logical, qos: m.qos })
+        s.waiting_bytes += logical
+        b.stored += logical
+    }
+    for i in 0..rs.pending.len() {
+        let m = rs.pending[i]
+        let logical = publish_qos_frame_len(m.topic.len(), m.payload.len())
+        if logical > max_stored || b.stored > max_stored - logical {
+            continue
+        }
+        let msg = alloc_message(mut b, m.topic.clone(), m.payload.clone())
+        s.pending_in.push(PendingIn { pid: m.pid, msg: msg, retain: m.retain, logical: logical })
+        b.stored += logical
+    }
+    b.sessions.push(move s)
+    b.by_client.insert(b.sessions[slot].client_id.clone(), slot)
+    b.offline_sessions += 1
+    b.next_offline_seq += 1
+    b.sessions[slot].offline_seq = b.next_offline_seq
+    b.next_timer_token += 1
+    let token = b.next_timer_token
+    b.sessions[slot].expiry_token = token
+    let due = sat_add(since, b.limits.session_expiry_ms)
+    heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: 2, pid: 0, token: token })
+}
+
+/// Decodes a state record produced by `export_state` into a fresh broker. Restored persistent
+/// sessions are offline; their expiry timer is derived from `now`. Over-limit recovered data is
+/// dropped deterministically (retained/session/subscription/stored-byte caps).
+pub fn decode_state(limits: Limits, seed: [u8; 16], data: [u8], now: u64) -> Option<Broker> {
+    let r = StateReader { data: std.bytes.Bytes.with_capacity(data.len()), pos: 0 }
+    r.data.push_bytes(data)
+    let .Some(ver) = rd_u8(mut r) else { return .None }
+    if ver != STATE_VERSION {
+        return .None
+    }
+    let b = Broker.new(limits, seed)
+    let .Some(rcount) = rd_u64(mut r) else { return .None }
+    for _ in 0..rcount {
+        let .Some(topic) = rd_str(mut r) else { return .None }
+        if topic.is_empty() { return .None }
+        let .Some(payload) = rd_payload(mut r) else { return .None }
+        let .Some(qos) = rd_u8(mut r) else { return .None }
+        if qos > 2 { return .None }
+        set_retained(mut b, topic, payload.view_of(), qos)
+    }
+    let .Some(scount) = rd_u64(mut r) else { return .None }
+    for _ in 0..scount {
+        let .Some(client_id) = rd_str(mut r) else { return .None }
+        if client_id.is_empty() { return .None }
+        let .Some(offline) = rd_bool(mut r) else { return .None }
+        let .Some(offline_since) = rd_u64(mut r) else { return .None }
+        let .Some(next_pid) = rd_u16(mut r) else { return .None }
+        let .Some(sub_n) = rd_u64(mut r) else { return .None }
+        let filters: Vec<str> = []
+        let grants: Vec<u8> = []
+        for _ in 0..sub_n {
+            let .Some(f) = rd_str(mut r) else { return .None }
+            if f.is_empty() { return .None }
+            let .Some(g) = rd_u8(mut r) else { return .None }
+            if g > 2 { return .None }
+            filters.push(f)
+            grants.push(g)
+        }
+        let .Some(inf_n) = rd_u64(mut r) else { return .None }
+        let inflight: Vec<RestoredMsg> = []
+        for _ in 0..inf_n {
+            let .Some(m) = read_restored_msg(mut r, true, true) else { return .None }
+            inflight.push(m)
+        }
+        let .Some(wait_n) = rd_u64(mut r) else { return .None }
+        let waiting: Vec<RestoredMsg> = []
+        for _ in 0..wait_n {
+            let .Some(retain) = rd_bool(mut r) else { return .None }
+            let .Some(q) = rd_u8(mut r) else { return .None }
+            if q != 1 && q != 2 { return .None }
+            let .Some(topic) = rd_str(mut r) else { return .None }
+            if topic.is_empty() { return .None }
+            let .Some(payload) = rd_payload(mut r) else { return .None }
+            waiting.push(RestoredMsg { pid: 0, retain: retain, qos: q, state: 0, topic: topic, payload: payload })
+        }
+        let .Some(pend_n) = rd_u64(mut r) else { return .None }
+        let pending: Vec<RestoredMsg> = []
+        for _ in 0..pend_n {
+            let .Some(pid) = rd_u16(mut r) else { return .None }
+            if pid == 0 { return .None }
+            let .Some(retain) = rd_bool(mut r) else { return .None }
+            let .Some(topic) = rd_str(mut r) else { return .None }
+            if topic.is_empty() { return .None }
+            let .Some(payload) = rd_payload(mut r) else { return .None }
+            pending.push(RestoredMsg { pid: pid, retain: retain, qos: 0, state: 0, topic: topic, payload: payload })
+        }
+        let rs = RestoredSession {
+            client_id: client_id,
+            offline: offline,
+            offline_since: offline_since,
+            next_pid: next_pid,
+            filters: filters,
+            grants: grants,
+            inflight: inflight,
+            waiting: waiting,
+            pending: pending,
+        }
+        restore_session(mut b, move rs, now)
+    }
+    if r.pos != r.data.len() {
+        return .None
+    }
+    .Some(b)
+}
+
 test "connect handshake and client id rules" {
     let b = new_broker()
     assert open(mut b, 1, 0)
@@ -6453,4 +6960,236 @@ test "retained replay cleanup on offline disconnect, expiry and takeover" {
     let st = find_slot(b, 6) ?? 0
     assert b.sessions[st].alive && b.sessions[st].replay.is_empty()
     assert stored_bytes(b) == 45
+}
+
+// ---- P3 persistence state/frame unit tests ----
+
+priv fn bytes_has(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if hay.len() < needle.len() { return false }
+    for i in 0..=(hay.len() - needle.len()) {
+        let ok = for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "persistence frame codec detects torn tails, checksum corruption and snapshots" {
+    let p1 = std.bytes.Bytes.new()
+    p1.push_bytes(b"abcd")
+    let p2 = std.bytes.Bytes.new()
+    p2.push_bytes(b"xy")
+    let f1 = encode_journal_frame(p1.view_of())
+    let f2 = encode_journal_frame(p2.view_of())
+    let joined = std.bytes.Bytes.with_capacity(f1.len() + f2.len() + 8)
+    joined.push_bytes(f1.view_of())
+    joined.push_bytes(f2.view_of())
+    joined.push_bytes(b"\x00\xff\x13torn")
+    let scan = scan_journal_frames(joined.view_of())
+    assert scan.has_payload && scan.valid_end == f1.len() + f2.len()
+    assert scan.payload.view_of().eq(b"xy")
+
+    let bad = std.bytes.Bytes.with_capacity(f1.len())
+    bad.push_bytes(f1.view_of())
+    let v = bad.byte(bad.len() - 1)
+    bad.set(bad.len() - 1, v ^ 0xFF)
+    let scan_bad = scan_journal_frames(bad.view_of())
+    assert !scan_bad.has_payload && scan_bad.valid_end == 0
+
+    let snap = encode_snapshot_frame(p1.view_of())
+    let parsed = parse_snapshot_frame(snap.view_of()) ?? std.bytes.Bytes.new()
+    assert parsed.view_of().eq(b"abcd")
+    let as_journal = encode_journal_frame(p1.view_of())
+    assert parse_snapshot_frame(as_journal.view_of()) is .None
+    let extra = std.bytes.Bytes.with_capacity(snap.len() + 1)
+    extra.push_bytes(snap.view_of())
+    extra.push_byte(0)
+    assert parse_snapshot_frame(extra.view_of()) is .None
+}
+
+test "persistence state roundtrip restores retained, offline queues and qos2 states" {
+    let lim = Limits { max_inflight: 1, session_expiry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(lim, test_seed())
+    open_connected(mut b, 1, "pub")
+    receive(mut b, 1, publish_qos1_retain_pkt("r/1", "rv1", 1), 100)
+    let _ = drain_out(mut b, 1)
+    inbound_qos2_complete(mut b, 1, "r/2", "rv2", 2, true, 100)
+
+    // Offline persistent session FIFO queue with QoS1 and QoS2-completed deliveries.
+    connect_persist_sub(mut b, 2, "off", "o/#", 100)
+    let _ = drain_out(mut b, 2)
+    closed(mut b, 2, 100)
+    receive(mut b, 1, publish_qos1_pkt("o/x", "off1", 3), 150)
+    let _ = drain_out(mut b, 1)
+    inbound_qos2_complete(mut b, 1, "o/y", "off2", 4, false, 150)
+
+    // Online persistent session with one unacked inflight and one waiting (window 1).
+    connect_persist_sub(mut b, 3, "w", "q/#", 200)
+    let _ = drain_out(mut b, 3)
+    receive(mut b, 1, publish_qos1_pkt("q/x", "m1", 5), 210)
+    let _ = drain_out(mut b, 1)
+    let w1 = drain_out(mut b, 3)
+    assert w1.len() > 0
+    receive(mut b, 1, publish_qos1_pkt("q/x", "m2", 6), 220)
+    let _ = drain_out(mut b, 1)
+
+    // Outbound QoS2 awaiting PUBCOMP on persistent session.
+    open_persistent(mut b, 4, "q2", 300)
+    receive(mut b, 4, subscribe_pkt(1, "z/#", 2), 300)
+    let sub4 = drain_out(mut b, 4)
+    assert sub4.len() == 5
+    inbound_qos2_complete(mut b, 1, "z/x", "zm", 7, false, 310)
+    let zf = drain_out(mut b, 4)
+    assert zf.len() > 0
+    let zpid: u16 = 1
+    receive(mut b, 4, pubrec_pkt(zpid), 320)
+    let rel = drain_out(mut b, 4)
+    let want_rel = pubrel_pkt(zpid)
+    assert rel.view_of().eq(want_rel.view_of())
+
+    // Inbound QoS2 pending on a persistent publisher.
+    open_persistent(mut b, 5, "in", 400)
+    let _ = drain_out(mut b, 5)
+    receive(mut b, 5, publish_qos2_pkt("in/x", "iv", 9), 410)
+    let rec = drain_out(mut b, 5)
+    let want_rec = pubrec_pkt(9)
+    assert rec.view_of().eq(want_rec.view_of())
+
+    // Clean publisher is not part of durable state.
+    closed(mut b, 1, 500)
+    let blob = export_state(b)
+    assert blob.len() > 0
+    let restored_opt = decode_state(lim, test_seed(), blob.view_of(), 500)
+    let .Some(r) = restored_opt else { assert false; return }
+    // Retained: two entries, stored QoS 1 and 2.
+    let relive: u64 = 0
+    let rq1: u8 = 0
+    let rq2: u8 = 0
+    for i in 0..r.retained.len() {
+        if r.retained[i].alive {
+            relive += 1
+            if r.retained[i].topic == "r/1" { rq1 = r.retained[i].qos }
+            if r.retained[i].topic == "r/2" { rq2 = r.retained[i].qos }
+        }
+    }
+    assert relive == 2 && rq1 == 1 && rq2 == 2
+    assert find_client_slot(r, "off") is .Some(_)
+    assert find_client_slot(r, "w") is .Some(_)
+    assert find_client_slot(r, "q2") is .Some(_)
+    assert find_client_slot(r, "in") is .Some(_)
+    assert find_client_slot(r, "pub") is .None
+    // Restored internal queues match.
+    let off_slot = find_client_slot(r, "off") ?? 0
+    assert r.sessions[off_slot].waiting.len() == 2 && r.sessions[off_slot].offline
+    let w_slot = find_client_slot(r, "w") ?? 0
+    assert r.sessions[w_slot].inflight.len() == 1 && r.sessions[w_slot].waiting.len() == 1
+    assert r.sessions[w_slot].inflight[0].state == INFLIGHT_AWAIT_ACK
+    let q2_slot = find_client_slot(r, "q2") ?? 0
+    assert r.sessions[q2_slot].inflight.len() == 1 && r.sessions[q2_slot].inflight[0].state == INFLIGHT_AWAIT_PUBCOMP
+    let in_slot = find_client_slot(r, "in") ?? 0
+    assert r.sessions[in_slot].pending_in.len() == 1 && r.sessions[in_slot].pending_in[0].pid == 9
+
+    // Retained replay uses stored QoS and min(stored, granted).
+    open_clean(mut r, 10, "rsub", 600)
+    receive(mut r, 10, subscribe_pkt(1, "r/#", 1), 600)
+    let rout = drain_out(mut r, 10)
+    assert bytes_has(rout.view_of(), b"rv1") && !bytes_has(rout.view_of(), b"rv2")
+    let rsub_slot = find_client_slot(r, "rsub") ?? 0
+    let rsub_pid = r.sessions[rsub_slot].inflight[0].pid
+    receive(mut r, 10, puback_pkt_bytes(rsub_pid), 610)
+    let rout2 = drain_out(mut r, 10)
+    assert bytes_has(rout2.view_of(), b"rv2")
+
+    // Offline queue resumes FIFO; first message is DUP=0 and its ack pops the second.
+    assert open(mut r, 11, 700)
+    receive(mut r, 11, connect_mode_pkt("off", false, 0), 700)
+    let co = drain_out(mut r, 11)
+    assert co.view_range(0, 4).eq(b"\x20\x02\x01\x00")
+    let off1 = co.view_range(4, co.len())
+    assert bytes_has(off1, b"off1") && !bytes_has(off1, b"off2")
+    assert (off1[0] & 0x08) == 0
+    let off_slot2 = find_client_slot(r, "off") ?? 0
+    let off_pid = r.sessions[off_slot2].inflight[0].pid
+    receive(mut r, 11, puback_pkt_bytes(off_pid), 710)
+    let off2 = drain_out(mut r, 11)
+    assert bytes_has(off2.view_of(), b"off2") && (off2.view_of()[0] & 0x08) == 0
+
+    // Inflight retransmits DUP=1 with the same pid; waiting is promoted only after PUBACK.
+    assert open(mut r, 12, 800)
+    receive(mut r, 12, connect_mode_pkt("w", false, 0), 800)
+    let cw = drain_out(mut r, 12)
+    assert cw.view_range(0, 4).eq(b"\x20\x02\x01\x00")
+    let rw = cw.view_range(4, cw.len())
+    assert bytes_has(rw, b"m1") && !bytes_has(rw, b"m2")
+    assert (rw[0] & 0x08) != 0
+    let w_slot2 = find_client_slot(r, "w") ?? 0
+    let w_pid = r.sessions[w_slot2].inflight[0].pid
+    receive(mut r, 12, puback_pkt_bytes(w_pid), 810)
+    let rw2 = drain_out(mut r, 12)
+    assert bytes_has(rw2.view_of(), b"m2")
+
+    // QoS2 AwaitPubcomp resends only PUBREL (no PUBLISH) and completes on PUBCOMP.
+    assert open(mut r, 13, 900)
+    receive(mut r, 13, connect_mode_pkt("q2", false, 0), 900)
+    let cq = drain_out(mut r, 13)
+    assert cq.view_range(0, 4).eq(b"\x20\x02\x01\x00")
+    let want_rel2 = pubrel_pkt(zpid)
+    assert cq.view_range(4, cq.len()).eq(want_rel2.view_of())
+    receive(mut r, 13, pubcomp_pkt(zpid), 910)
+    let q2_slot2 = find_client_slot(r, "q2") ?? 0
+    assert r.sessions[q2_slot2].inflight.is_empty()
+
+    // Inbound pending completes once on PUBREL after restart and delivers.
+    assert open(mut r, 14, 1000)
+    receive(mut r, 14, connect_mode_pkt("in", false, 0), 1000)
+    let cin = drain_out(mut r, 14)
+    assert cin.view_of().eq(b"\x20\x02\x01\x00")
+    open_clean(mut r, 15, "watch", 1000)
+    receive(mut r, 15, subscribe_pkt(1, "in/#", 1), 1000)
+    let _ = drain_out(mut r, 15)
+    receive(mut r, 14, pubrel_pkt(9), 1010)
+    let comp = drain_out(mut r, 14)
+    let want_comp = pubcomp_pkt(9)
+    assert comp.view_of().eq(want_comp.view_of())
+    let watched = drain_out(mut r, 15)
+    assert bytes_has(watched.view_of(), b"iv")
+    receive(mut r, 14, pubrel_pkt(9), 1020)
+    let comp2 = drain_out(mut r, 14)
+    assert comp2.view_of().eq(want_comp.view_of())
+    let watched2 = drain_out(mut r, 15)
+    assert watched2.is_empty()
+}
+
+test "persistence restored expiry accounts for elapsed downtime and removes session" {
+    let lim = Limits { session_expiry_ms: 1200, ..Limits.standard() }
+    let b = Broker.new(lim, test_seed())
+    connect_persist_sub(mut b, 1, "exp", "e/#", 1000)
+    let _ = drain_out(mut b, 1)
+    closed(mut b, 1, 1000)
+    let blob = export_state(b)
+    // Restored 1000ms later: still present (reconnect session_present=1).
+    let alive_opt = decode_state(lim, test_seed(), blob.view_of(), 2000)
+    let .Some(a) = alive_opt else { assert false; return }
+    assert find_client_slot(a, "exp") is .Some(_)
+    assert open(mut a, 2, 2000)
+    receive(mut a, 2, connect_mode_pkt("exp", false, 0), 2000)
+    let ca = drain_out(mut a, 2)
+    assert ca.view_of().eq(b"\x20\x02\x01\x00")
+    // Restored 1300ms later: expired; tick removes it and CONNECT sees no session.
+    let dead_opt = decode_state(lim, test_seed(), blob.view_of(), 2300)
+    let .Some(d) = dead_opt else { assert false; return }
+    tick(mut d, 2300)
+    assert find_client_slot(d, "exp") is .None
+    assert open(mut d, 2, 2400)
+    receive(mut d, 2, connect_mode_pkt("exp", false, 0), 2400)
+    let connack = drain_out(mut d, 2)
+    let want = std.bytes.Bytes.new()
+    push_connack(mut want, false, 0)
+    assert connack.view_of().eq(want.view_of())
 }

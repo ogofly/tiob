@@ -4,7 +4,8 @@
 
 | 层 | 脚本 / 目录 | 结果 |
 |---|---|---|
-| 核心纯性 + 单测 + lint | `scripts/verify-core.sh`、`scripts/check-core.sh` | 101 个单测全过，lint 0，核心无 `needs`/IO/时钟/随机 |
+| 核心纯性 + 单测 + lint | `scripts/verify-core.sh`、`scripts/check-core.sh` | 104 个单测全过（P3 新增 3 个状态/帧单测），lint 0，核心无 `needs`/IO/时钟/随机 |
+| P3 持久化与崩溃恢复 | `scripts/verify-persistence.sh`、`tests/persistence/persistence_broker.py` | 9 项全过：重启恢复 retained/订阅；inflight/离线队列/入站+出站 QoS2 kill -9 恢复；PUBACK 后立即 kill -9 零丢失；journal 尾垃圾截断+损坏 snapshot 启动失败；跨重启过期；SIGTERM snapshot+清 journal+退出 0；撕裂尾截断后新记录持久；4 轮 kill -9 风暴已确认零丢失；在线 1 MiB 压缩后 kill -9 数据完整 |
 | 实时 e2e | `scripts/e2e.sh` | 17 项（mosquitto 客户端 + 原始 socket：keepalive、超限包、分片、畸形、QoS2 握手） |
 | Mosquitto 差分 | `tests/diff/diff_broker.py` | 88 用例，0 非预期差异；allowlist 仅 2 条协议版本差异（MQTT5 / MQTT 3.1） |
 | 黑盒验收（阶段门禁） | `tests/{limits,qos1,qos2,sessions,fairness}/*.py` | 7 + 7 + 8 + 9 + 3 项全过 |

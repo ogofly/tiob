@@ -403,37 +403,223 @@ priv fn close_server(move s: Server) needs { std.sys.Net } {
     })
 }
 
-/// Listens on 127.0.0.1:`port` and serves until waiting fails.
-pub fn serve(port: u16, limits: Limits) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
-    let blocked: Option<std.sys.IoError> = try {
-        std.sys.Net.set_nonblocking(listener, true)?
-        .None
+const SIGNAL_POLL_NS: u64 = 100000000
+
+priv fn close_watcher(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    std.sys.Signals.close(move w) ?? ()
+}
+
+/// Compacts the journal when it reached `COMPACT_JOURNAL_BYTES`; returns false on failure.
+priv fn compact_journal_if_due(mut store: Store, b: Broker) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if journal_bytes(store) < COMPACT_JOURNAL_BYTES {
+        return true
+    }
+    let payload = export_state(b)
+    let ok = try {
+        compact_store(mut store, payload.view_of())?
+        true
     } catch {
-        err => .Some(err),
+        err => {
+            std.sys.Stdio.eprintln("tio: persistence: ${err.message}")
+            false
+        },
     }
-    if blocked is .Some(value) {
+    ok
+}
+
+/// Serves with durable persistence enabled (`data_dir` non-empty). Returns 0 on graceful
+/// SIGTERM shutdown (after snapshot compaction), 1 on any I/O or persistence failure.
+priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, data_dir: str) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+    let seed_opt: Option<[u8; 16]> = try { .Some(random_seed()?) } catch { std.os.Errno { .. } => .None }
+    let .Some(seed) = seed_opt else {
+        std.sys.Stdio.eprintln("tio: persistence: no randomness for broker seed")
+        return 1
+    }
+    let opened: Option<(Store, Option<std.bytes.Bytes>)> = try {
+        .Some(open_store(data_dir)?)
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("tio: persistence: ${err.message}")
+            .None
+        },
+    }
+    let .Some(opened) = opened else {
+        return 1
+    }
+    let (store, state) = opened
+    defer close_store(move store)
+    let now = now_ms()
+    let broker_opt: Option<Broker> = match state {
+        .Some(payload) => decode_state(limits, seed, payload.view_of(), now),
+        .None => .Some(Broker.new(limits, seed)),
+    }
+    let .Some(broker) = broker_opt else {
+        std.sys.Stdio.eprintln("tio: persistence: corrupt state record")
+        return 1
+    }
+    let watcher_opt: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(watcher) = watcher_opt else {
+        std.sys.Stdio.eprintln("tio: persistence: cannot watch SIGTERM")
+        return 1
+    }
+    defer close_watcher(move watcher)
+    let s = Server { broker: broker, socks: Vec.new(), round: 0 }
+    defer close_server(move s)
+    let last_saved = export_state(s.broker)
+    if !compact_journal_if_due(mut store, s.broker) {
+        return 1
+    }
+    let listener_raw = listener.borrow().raw_fd()
+    if !watch_token(mut poll, listener_raw, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+        std.sys.Stdio.eprintln("tio: persistence: cannot register listener")
+        return 1
+    }
+    let graceful: bool = loop {
+        let sig_opt: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(watcher)? } catch { std.sys.IoError { .. } => .None }
+        if sig_opt is .Some(_) {
+            break true
+        }
+        let now = now_ms()
+        let dl = deadline(mut s.broker)
+        let work = has_work(s.broker)
+        let timeout: Option<u64> = if work {
+            .Some(0)
+        } else if dl == NO_DEADLINE {
+            .Some(SIGNAL_POLL_NS)
+        } else if dl > now {
+            let want = (dl - now) * 1000000
+            if want > SIGNAL_POLL_NS { .Some(SIGNAL_POLL_NS) } else { .Some(want) }
+        } else {
+            .Some(0)
+        }
+        let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, timeout)?
+            let now2 = now_ms()
+            s.round += 1
+            let round = s.round
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER_TOKEN {
+                    accept_all(mut s, mut poll, listener, now2, round)
+                } else {
+                    on_client(mut s, mut poll, ev.token.raw, ev.writable, ev.hangup || ev.error, now2, round)
+                }
+            }
+            service(mut s.broker, now2)
+            tick(mut s.broker, now2)
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if failed is .Some(_) {
+            break false
+        }
+        // Write-ahead: durable state is fsynced before any queued reply reaches a client.
+        let flushed = try {
+            flush_if_changed(s.broker, mut store, mut last_saved)?
+            true
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("tio: persistence: ${err.message}")
+                false
+            },
+        }
+        if !flushed {
+            break false
+        }
+        if !compact_journal_if_due(mut store, s.broker) {
+            break false
+        }
+        let now3 = now_ms()
+        loop {
+            let removed = sweep_once(mut s, mut poll, now3)
+            if removed == 0 {
+                break
+            }
+        }
+        // Closing/takeover during sweep may have changed persistent state or fanned out wills.
+        let flushed2 = try {
+            flush_if_changed(s.broker, mut store, mut last_saved)?
+            true
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("tio: persistence: ${err.message}")
+                false
+            },
+        }
+        if !flushed2 {
+            break false
+        }
+        if !compact_journal_if_due(mut store, s.broker) {
+            break false
+        }
+    }
+    if graceful {
+        let payload = export_state(s.broker)
+        let saved = try {
+            compact_store(mut store, payload.view_of())?
+            true
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("tio: persistence: ${err.message}")
+                false
+            },
+        }
+        if saved { 0 } else { 1 }
+    } else {
+        1
+    }
+}
+
+/// Listens on 127.0.0.1:`port` and serves; returns the process exit code.
+/// With an empty `data_dir` it is the memory-only server; otherwise durable persistence is on.
+pub fn serve(port: u16, limits: Limits, data_dir: str) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+    let listener_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(listener) = listener_opt else {
+        std.sys.Stdio.eprintln("tio: cannot listen")
+        return 1
+    }
+    let nonblocked = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nonblocked {
         std.sys.Net.close_quiet(move listener)
-        fail value
+        std.sys.Stdio.eprintln("tio: cannot set listener nonblocking")
+        return 1
     }
-    let poll: Option<std.sys.Poller> = try {
+    let poll_opt: Option<std.sys.Poller> = try {
         .Some(std.sys.Poll.open()?)
     } catch {
-        std.sys.IoError { kind: _, path: _ } => .None,
+        std.sys.IoError { .. } => .None,
     }
-    match poll {
-        .None => {
-            std.sys.Net.close_quiet(move listener)
-            fail std.sys.io(std.sys.IoKind.Invalid, "poll")
-        },
-        .Some(queue) => {
-            let q = queue
-            let stopped = run(listener, mut q, limits)
-            std.sys.Poll.close(mut q) ?? ()
-            std.sys.Net.close_quiet(move listener)
-            fail stopped
-        },
+    let .Some(queue) = poll_opt else {
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.eprintln("tio: cannot open poller")
+        return 1
     }
+    let q = queue
+    let code = if data_dir.is_empty() {
+        let _stopped = run(listener, mut q, limits)
+        std.sys.Stdio.eprintln("tio: server stopped with an I/O error")
+        1
+    } else {
+        run_persistent(listener, mut q, limits, data_dir)
+    }
+    std.sys.Poll.close(mut q) ?? ()
+    std.sys.Net.close_quiet(move listener)
+    code
 }
 
 test "runtime read allowance caps a connection per poll round" {
