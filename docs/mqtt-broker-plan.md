@@ -97,8 +97,8 @@ main.blood                   示例入口
 
 - [x] P1a QoS 0 细节：CONNECT/keepalive/遗嘱/retained/SUBSCRIBE 校验/畸形包/上限，全部补测试；与 Mosquitto 差分对比（验收：39 单测、e2e 17 项、diff 79 用例/4 条有校验器的已知差异、fuzz 60s 0 失败）
 - [x] P1b 数据结构：消息 slab + 引用计数、会话 slab、订阅 trie、retained trie、定时器堆、SecureMap、内存记账与各项上限（验收：52 单测、limits 7 项、e2e 17、diff 79/4、fuzz 10s；retained 补发统一为只受 max_outbox 约束）
-- [ ] P1c QoS 1：入站正确按订阅 QoS 投递；出站 packet id/inflight/PUBACK/超时重传/重连重传；QoS 2 入站断开
-- [ ] P1d 会话：clean=0 进程内持久会话、离线 QoS 1 队列（上限+溢出策略）、顶替、会话过期策略、`session_present`
+- [x] P1c QoS 1：入站正确按订阅 QoS 投递；出站 packet id/inflight/PUBACK/超时重传；retained/遗嘱 QoS 上限 1；QoS 2 入站断开（验收：61 单测、qos1 7 项、limits 7、e2e 17、diff 79/4、fuzz；重连重传随 P1d clean=0 会话）
+- [ ] P1d 会话：clean=0 进程内持久会话、重连重传（inflight 恢复）、离线 QoS 1 队列（上限+溢出策略）、顶替、会话过期策略、`session_present`
 - [ ] P1e 公平调度：每连接每轮预算、outbox 高水位暂停读、retained 分批补发
 - 出口：3.1.1 QoS 0/1 与 Mosquitto 差分一致；断网重连/重复 PUBACK/大量 retained/退订重订等场景全过
 

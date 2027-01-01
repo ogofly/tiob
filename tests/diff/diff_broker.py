@@ -32,12 +32,12 @@ ALLOWED = {
         lambda a, b: b == [["after", "20020001", True]],
     ),
     "subscribe qos 2": (
-        "QoS 1/2 outbound is deferred to P1c (README known limitation): tio grants QoS 0 in SUBACK "
-        "where Mosquitto grants the requested QoS 2",
-        lambda a, b: b == [["connack", "20020000", False], ["suback", "9003000700", False]],
+        "QoS 2 outbound is not supported (README known limitation): tio caps the SUBACK grant at "
+        "max supported QoS 1 ([MQTT-3.8.4-5]) where Mosquitto grants the requested QoS 2",
+        lambda a, b: b == [["connack", "20020000", False], ["suback", "9003000701", False]],
     ),
     "publish qos2 deferred closes": (
-        "QoS 2 inbound is deferred to P1c and documented in README: tio closes the connection on an "
+        "QoS 2 inbound is not supported yet (deferred, documented in README): tio closes the connection on an "
         "inbound QoS 2 PUBLISH instead of completing PUBREC/PUBREL/PUBCOMP ([MQTT-3.3.4]/[MQTT-4.3.3])",
         lambda a, b: b == [["connack", "20020000", False], ["after", "", True]],
     ),

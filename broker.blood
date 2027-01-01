@@ -11,9 +11,10 @@ pub const MAX_SUBSCRIPTIONS: u64 = 10000
 pub const MAX_RETAINED: u64 = 10000
 pub const MAX_RETAINED_BYTES: u64 = 16777216
 pub const MAX_STORED_BYTES: u64 = 67108864
+pub const MAX_INFLIGHT: u64 = 20
+pub const RETRY_MS: u64 = 20000
 
 /// Kernel limits, set by the runtime at construction.
-@derive(Copy)
 pub struct Limits {
     pub max_packet: u64
     pub max_outbox: u64
@@ -23,6 +24,8 @@ pub struct Limits {
     pub max_retained: u64
     pub max_retained_bytes: u64
     pub max_stored_bytes: u64
+    pub max_inflight: u64
+    pub retry_ms: u64
 }
 
 pub fn Limits.standard() -> Limits {
@@ -35,6 +38,8 @@ pub fn Limits.standard() -> Limits {
         max_retained: MAX_RETAINED,
         max_retained_bytes: MAX_RETAINED_BYTES,
         max_stored_bytes: MAX_STORED_BYTES,
+        max_inflight: MAX_INFLIGHT,
+        retry_ms: RETRY_MS,
     }
 }
 
@@ -47,12 +52,42 @@ pub struct Retained {
     pub seq: u64,
     pub topic: str,
     pub payload: Vec<u8>,
+    /// Publish QoS capped at 1; replayed at min(qos, granted).
+    pub qos: u8,
 }
 
 /// One queued outbox frame: a rendered control reply or a reference to a shared message.
 pub enum OutItem {
     Control { bytes: std.bytes.Bytes }
     Publish { msg: u64, retain: bool }
+    Qos1 { msg: u64, retain: bool, pid: u16, dup: bool }
+}
+
+/// One outbound QoS 1 message awaiting its PUBACK.
+@derive(Copy)
+pub struct Inflight {
+    pub pid: u16
+    pub msg: u64
+    pub retain: bool
+    /// Logical frame bytes (including packet id), counted once in `stored_bytes` until PUBACK.
+    pub logical: u64
+    pub due: u64
+    pub token: u64
+}
+
+/// One QoS 1 delivery waiting for an inflight slot (FIFO).
+@derive(Copy)
+pub struct Waiting {
+    pub msg: u64
+    pub retain: bool
+    pub logical: u64
+}
+
+/// One subscription entry in the trie: session slot plus granted QoS (0 or 1).
+@derive(Copy)
+pub struct SubEntry {
+    pub slot: u64,
+    pub qos: u8,
 }
 
 /// One publish payload/topic shared by all queued copies of a fanout.
@@ -70,25 +105,36 @@ pub struct Session {
     pub connected: bool,
     pub will: Option<Will>,
     pub filters: Vec<str>,
+    /// Granted QoS (0/1) aligned with `filters`.
+    pub grants: Vec<u8>,
     pub inbox: std.bytes.Bytes,
     pub outbox: Vec<OutItem>,
-    /// Logical encoded bytes currently in `outbox`.
+    /// Logical encoded bytes currently in `outbox` (all frames, including QoS 1).
     pub outbox_len: u64,
+    /// Rendered QoS 1 frame bytes currently in `outbox` (already charged as logical bytes).
+    pub outbox_qos1: u64,
     /// Bytes handed to the runtime by `take_out` and not yet reported through `wrote`.
     pub inflight_out: u64,
+    /// Rendered QoS 1 frame bytes inside `inflight_out`.
+    pub inflight_qos1: u64,
+    pub inflight: Vec<Inflight>,
+    pub waiting: Vec<Waiting>,
+    /// Sum of logical bytes of `waiting` entries.
+    pub waiting_bytes: u64,
     pub keepalive: u16,
     pub last_packet_at: u64,
     /// Kernel asks the runtime to close after flushing what is queued.
     pub closing: bool,
     pub alive: bool,
     priv timer_token: u64,
+    priv next_pid: u16,
 }
 
 /// Subscription trie node; children are keyed by topic level in a SecureMap.
 pub struct SubNode {
     pub alive: bool,
     pub children: std.SecureMap<str, u64>,
-    pub subs: Vec<u64>,
+    pub subs: Vec<SubEntry>,
     pub parent: u64,
     pub edge: str,
 }
@@ -106,6 +152,9 @@ pub struct RetNode {
 struct TimerItem {
     due: u64,
     handle: u64,
+    /// 0 = keepalive, 1 = QoS 1 retransmit.
+    kind: u8,
+    pid: u16,
     token: u64,
 }
 
@@ -113,6 +162,7 @@ struct TimerItem {
 struct MatchCount {
     slot: u64,
     count: u64,
+    qos: u8,
 }
 
 /// All broker state; `handle` is any caller-chosen connection id (the server uses fd + 1).
@@ -152,6 +202,21 @@ priv fn new_children(key: std.crypto.SipKey) -> std.SecureMap<str, u64> {
     std.SecureMap.with_key<str, u64>(key)
 }
 
+priv fn copy_limits(l: Limits) -> Limits {
+    Limits {
+        max_packet: l.max_packet,
+        max_outbox: l.max_outbox,
+        max_inbox: l.max_inbox,
+        max_sessions: l.max_sessions,
+        max_subscriptions: l.max_subscriptions,
+        max_retained: l.max_retained,
+        max_retained_bytes: l.max_retained_bytes,
+        max_stored_bytes: l.max_stored_bytes,
+        max_inflight: l.max_inflight,
+        retry_ms: l.retry_ms,
+    }
+}
+
 pub fn Broker.new(limits: Limits, seed: [u8; 16]) -> Broker {
     let key = std.crypto.SipKey.from_bytes(seed)
     let sub_nodes: Vec<SubNode> = []
@@ -173,7 +238,7 @@ pub fn Broker.new(limits: Limits, seed: [u8; 16]) -> Broker {
     Broker {
         sessions: Vec.new(),
         retained: Vec.new(),
-        limits: limits,
+        limits: copy_limits(limits),
         key: key,
         by_handle: std.Map.new<u64, u64>(),
         by_client: std.SecureMap.with_key<str, u64>(key),
@@ -209,15 +274,22 @@ priv fn empty_session() -> Session {
         connected: false,
         will: .None,
         filters: Vec.new(),
+        grants: Vec.new(),
         inbox: std.bytes.Bytes.new(),
         outbox: Vec.new(),
         outbox_len: 0,
+        outbox_qos1: 0,
         inflight_out: 0,
+        inflight_qos1: 0,
+        inflight: Vec.new(),
+        waiting: Vec.new(),
+        waiting_bytes: 0,
         keepalive: 0,
         last_packet_at: 0,
         closing: false,
         alive: false,
         timer_token: 0,
+        next_pid: 1,
     }
 }
 
@@ -248,15 +320,22 @@ pub fn open(mut b: Broker, handle: u64, now: u64) -> bool {
         connected: false,
         will: .None,
         filters: Vec.new(),
+        grants: Vec.new(),
         inbox: std.bytes.Bytes.with_capacity(4096),
         outbox: Vec.new(),
         outbox_len: 0,
+        outbox_qos1: 0,
         inflight_out: 0,
+        inflight_qos1: 0,
+        inflight: Vec.new(),
+        waiting: Vec.new(),
+        waiting_bytes: 0,
         keepalive: 0,
         last_packet_at: now,
         closing: false,
         alive: true,
         timer_token: 0,
+        next_pid: 1,
     }
     let slot: u64 = 0
     let reused = b.free_slots.try_pop()
@@ -305,9 +384,8 @@ pub fn receive(mut b: Broker, handle: u64, data: [u8], now: u64) {
 
 /// The network connection is gone: publishes the will (unless DISCONNECT cleared it) and drops the session.
 pub fn closed(mut b: Broker, handle: u64, now: u64) {
-    let _ = now
     let .Some(s) = remove_session(mut b, handle) else { return }
-    fire_will(mut b, move s)
+    fire_will(mut b, move s, now)
 }
 
 /// Removes a session from all indexes and accounting; returns it with its will intact.
@@ -340,7 +418,15 @@ priv fn remove_session_at(mut b: Broker, slot: u64) -> Option<Session> {
     } else {
         b.sub_count = 0
     }
-    let bytes = s.client_id.len() + s.outbox_len + s.inflight_out
+    // QoS 1 logical bytes are in `stored`; rendered QoS 1 frames in outbox/inflight_out are not.
+    let rendered = s.outbox_len + s.inflight_out
+    let q1_rendered = s.outbox_qos1 + s.inflight_qos1
+    let rendered_ctrl = if rendered >= q1_rendered { rendered - q1_rendered } else { 0 }
+    let logical = s.waiting_bytes
+    for i in 0..s.inflight.len() {
+        logical += s.inflight[i].logical
+    }
+    let bytes = s.client_id.len() + rendered_ctrl + logical
     for i in 0..s.filters.len() {
         bytes += s.filters[i].len()
     }
@@ -353,8 +439,21 @@ priv fn remove_session_at(mut b: Broker, slot: u64) -> Option<Session> {
     for item in move frames {
         release_frame(mut b, move item)
     }
+    for i in 0..s.inflight.len() {
+        let entry = s.inflight[i]
+        release_message(mut b, entry.msg)
+    }
+    for i in 0..s.waiting.len() {
+        let item = s.waiting[i]
+        release_message(mut b, item.msg)
+    }
+    s.inflight.clear()
+    s.waiting.clear()
     s.outbox_len = 0
+    s.outbox_qos1 = 0
     s.inflight_out = 0
+    s.inflight_qos1 = 0
+    s.waiting_bytes = 0
     s.alive = false
     b.free_slots.push(slot)
     if b.live_sessions > 0 {
@@ -367,11 +466,12 @@ priv fn release_frame(mut b: Broker, move item: OutItem) {
     match move item {
         .Control { bytes: _ } => (),
         .Publish { msg, retain: _ } => release_message(mut b, msg),
+        .Qos1 { msg, retain: _, pid: _, dup: _ } => release_message(mut b, msg),
     }
 }
 
 /// Drops a session; if it had a will (no DISCONNECT cleared it), stores and publishes it.
-priv fn fire_will(mut b: Broker, move s: Session) {
+priv fn fire_will(mut b: Broker, move s: Session, now: u64) {
     if !s.connected {
         return
     }
@@ -379,10 +479,10 @@ priv fn fire_will(mut b: Broker, move s: Session) {
     match move will {
         .Some(w) => {
             if w.retain {
-                set_retained(mut b, w.topic, w.payload.view_of())
+                set_retained(mut b, w.topic, w.payload.view_of(), w.qos)
             }
             let msg = alloc_message(mut b, move w.topic, move w.payload)
-            let _ = route_message(mut b, msg, NO_DEADLINE)
+            let _ = route_message(mut b, msg, NO_DEADLINE, w.qos, now)
             release_message(mut b, msg)
         },
         .None => (),
@@ -402,24 +502,38 @@ pub fn take_out(mut b: Broker, handle: u64) -> std.bytes.Bytes {
                 push_publish(mut out, b.messages[msg].topic, b.messages[msg].payload.view_of(), retain)
                 release_message(mut b, msg)
             },
+            .Qos1 { msg, retain, pid, dup } => {
+                let duplicate = if dup { Qos1Dup.Duplicate } else { Qos1Dup.Fresh }
+                push_publish_qos1(mut out, b.messages[msg].topic, b.messages[msg].payload.view_of(), retain, duplicate, pid)
+                release_message(mut b, msg)
+            },
         }
     }
     let moved = s.outbox_len
     s.outbox_len = 0
     s.inflight_out += moved
+    s.inflight_qos1 += s.outbox_qos1
+    s.outbox_qos1 = 0
     put_slot(mut b, slot, move s)
     out
 }
 
 /// The runtime wrote `n` of the bytes handed out by `take_out`.
+/// Only control/QoS 0 bytes are deducted from `stored_bytes`; QoS 1 rendered bytes were never
+/// added there (their logical bytes are released by PUBACK). Deduction is QoS 1 first, which
+/// can only delay deducting control bytes on a partial mixed write, never over-deduct.
 pub fn wrote(mut b: Broker, handle: u64, n: u64, now: u64) {
     let _ = now
     let .Some(slot) = find_slot(b, handle) else { return }
     let cur = b.sessions[slot].inflight_out
     let paid = if n >= cur { cur } else { n }
     b.sessions[slot].inflight_out = cur - paid
-    if b.stored >= paid {
-        b.stored -= paid
+    let q1 = b.sessions[slot].inflight_qos1
+    let q1_paid = if paid >= q1 { q1 } else { paid }
+    b.sessions[slot].inflight_qos1 = q1 - q1_paid
+    let ctrl_paid = paid - q1_paid
+    if b.stored >= ctrl_paid {
+        b.stored -= ctrl_paid
     } else {
         b.stored = 0
     }
@@ -439,6 +553,11 @@ priv fn varint_len(n: u64) -> u64 {
 
 priv fn publish_frame_len(topic_len: u64, payload_len: u64) -> u64 {
     let rem = 2 + topic_len + payload_len
+    1 + varint_len(rem) + rem
+}
+
+priv fn publish_qos1_frame_len(topic_len: u64, payload_len: u64) -> u64 {
+    let rem = 2 + topic_len + 2 + payload_len
     1 + varint_len(rem) + rem
 }
 
@@ -512,6 +631,111 @@ priv fn emit_msg_checked(mut b: Broker, mut s: Session, msg_id: u64, retain: boo
     cap(mut s, b.limits.max_outbox)
 }
 
+priv fn find_inflight(s: Session, pid: u16) -> Option<u64> {
+    for i in 0..s.inflight.len() {
+        if s.inflight[i].pid == pid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Allocates the next free non-zero packet id for this session (1..=65535), wrapping around.
+priv fn alloc_pid(mut s: Session) -> Option<u16> {
+    let start = if s.next_pid == 0 { 1 } else { s.next_pid.to_u64() }
+    let tries: u64 = 0
+    while tries < 65535 {
+        let sum = start + tries
+        let wrapped = if sum > 65535 { sum - 65535 } else { sum }
+        let pid = wrapped.to_u16()
+        if pid != 0 && find_inflight(s, pid).is_none() {
+            s.next_pid = if pid == 65535 { 1 } else { pid + 1 }
+            return .Some(pid)
+        }
+        tries += 1
+    }
+    .None
+}
+
+/// Appends one QoS 1 PUBLISH frame for an inflight entry to the outbox (adds a message ref).
+priv fn push_qos1_frame(mut b: Broker, mut s: Session, msg: u64, retain: bool, pid: u16, dup: bool, flen: u64) {
+    let refs = b.messages[msg].refs
+    b.messages[msg].refs = refs + 1
+    s.outbox.push(OutItem.Qos1 { msg: msg, retain: retain, pid: pid, dup: dup })
+    s.outbox_len += flen
+    s.outbox_qos1 += flen
+    cap(mut s, b.limits.max_outbox)
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn retry_delay(b: Broker) -> u64 {
+    if b.limits.retry_ms == 0 { 1 } else { b.limits.retry_ms }
+}
+
+/// Inserts a new inflight entry with a fresh timer and queues its first (DUP=0) frame.
+priv fn start_inflight(mut b: Broker, mut s: Session, msg: u64, retain: bool, logical: u64, pid: u16, now: u64) {
+    b.next_timer_token += 1
+    let token = b.next_timer_token
+    let due = sat_add(now, retry_delay(b))
+    s.inflight.push(Inflight { pid: pid, msg: msg, retain: retain, logical: logical, due: due, token: token })
+    heap_push(mut b.timers, TimerItem { due: due, handle: s.handle, kind: 1, pid: pid, token: token })
+    push_qos1_frame(mut b, mut s, msg, retain, pid, false, logical)
+}
+
+/// Queues one QoS 1 delivery: directly inflight if a window slot is free, else FIFO waiting.
+/// Logical bytes (full PUBLISH frame length) are charged once to `stored_bytes` here.
+priv fn emit_qos1(mut b: Broker, mut s: Session, msg_id: u64, retain: bool, check_stored: bool, now: u64) {
+    if s.closing {
+        return
+    }
+    let topic_len = b.messages[msg_id].topic.len()
+    let payload_len = b.messages[msg_id].payload.len()
+    let logical = publish_qos1_frame_len(topic_len, payload_len)
+    let max_stored = b.limits.max_stored_bytes
+    let used = stored_bytes(b)
+    if check_stored && (logical > max_stored || used > max_stored - logical) {
+        s.closing = true
+        return
+    }
+    b.stored += logical
+    let refs = b.messages[msg_id].refs
+    b.messages[msg_id].refs = refs + 1
+    if s.waiting.is_empty() && s.inflight.len() < b.limits.max_inflight {
+        let pid_opt = alloc_pid(mut s)
+        if pid_opt is .Some(pid) {
+            start_inflight(mut b, mut s, msg_id, retain, logical, pid, now)
+            return
+        }
+    }
+    s.waiting.push(Waiting { msg: msg_id, retain: retain, logical: logical })
+    s.waiting_bytes += logical
+}
+
+/// Promotes queued QoS 1 deliveries FIFO while the inflight window has room.
+priv fn promote_waiting(mut b: Broker, mut s: Session, now: u64) {
+    while !s.closing && !s.waiting.is_empty() && s.inflight.len() < b.limits.max_inflight {
+        let pid_opt = alloc_pid(mut s)
+        if pid_opt is .None {
+            break
+        }
+        let .Some(pid) = pid_opt else { break }
+        let item = s.waiting[0]
+        let gone = s.waiting.try_remove(0)
+        if gone is .None {
+            break
+        }
+        if s.waiting_bytes >= item.logical {
+            s.waiting_bytes -= item.logical
+        } else {
+            s.waiting_bytes = 0
+        }
+        start_inflight(mut b, mut s, item.msg, item.retain, item.logical, pid, now)
+    }
+}
+
 priv fn alloc_message(mut b: Broker, move topic: str, move payload: Vec<u8>) -> u64 {
     let reused = b.msg_free.try_pop()
     if reused is .Some(id) {
@@ -579,7 +803,7 @@ priv fn free_sub_node(mut b: Broker, id: u64) {
     b.sub_free.push(id)
 }
 
-priv fn sub_insert(mut b: Broker, slot: u64, filter: str) {
+priv fn sub_insert(mut b: Broker, slot: u64, filter: str, qos: u8) {
     let levels = filter.split("/")
     let node = 0
     let i = 0
@@ -596,7 +820,27 @@ priv fn sub_insert(mut b: Broker, slot: u64, filter: str) {
         }
         i += 1
     }
-    b.sub_nodes[node].subs.push(slot)
+    b.sub_nodes[node].subs.push(SubEntry { slot: slot, qos: qos })
+}
+
+/// Replaces the granted QoS of an existing session subscription in the trie.
+priv fn sub_update_qos(mut b: Broker, slot: u64, filter: str, qos: u8) {
+    let levels = filter.split("/")
+    let node = 0
+    let i = 0
+    while i < levels.len() {
+        let lv = levels[i]
+        match b.sub_nodes[node].children.get_cloned_str(lv) {
+            .Some(child) => node = child,
+            .None => return,
+        }
+        i += 1
+    }
+    for j in 0..b.sub_nodes[node].subs.len() {
+        if b.sub_nodes[node].subs[j].slot == slot {
+            b.sub_nodes[node].subs[j].qos = qos
+        }
+    }
 }
 
 priv fn sub_remove(mut b: Broker, slot: u64, filter: str) {
@@ -621,7 +865,7 @@ priv fn sub_remove(mut b: Broker, slot: u64, filter: str) {
     // Remove this session's subscription(s) at the terminal node.
     let j = 0
     while j < b.sub_nodes[node].subs.len() {
-        if b.sub_nodes[node].subs[j] == slot {
+        if b.sub_nodes[node].subs[j].slot == slot {
             let _gone = b.sub_nodes[node].subs.try_remove(j)
         } else {
             j += 1
@@ -646,22 +890,22 @@ priv fn sub_remove(mut b: Broker, slot: u64, filter: str) {
     }
 }
 
-priv fn add_match(mut counts: Vec<MatchCount>, slot: u64) {
+priv fn add_match(mut counts: Vec<MatchCount>, slot: u64, qos: u8) {
     let i = 0
     while i < counts.len() {
-        if counts[i].slot == slot {
+        if counts[i].slot == slot && counts[i].qos == qos {
             counts[i].count += 1
             return
         }
         i += 1
     }
-    counts.push(MatchCount { slot: slot, count: 1 })
+    counts.push(MatchCount { slot: slot, count: 1, qos: qos })
 }
 
 priv fn add_node_subs(mut counts: Vec<MatchCount>, b: Broker, node: u64) {
     let subs = b.sub_nodes[node].subs
     for i in 0..subs.len() {
-        add_match(mut counts, subs[i])
+        add_match(mut counts, subs[i].slot, subs[i].qos)
     }
 }
 
@@ -801,7 +1045,7 @@ priv fn cleanup_ret_nodes(mut b: Broker, node: u64) {
 }
 
 /// Empty payload clears the retained message for `topic`; anything else replaces it if limits allow.
-priv fn set_retained(mut b: Broker, topic: str, payload: [u8]) {
+priv fn set_retained(mut b: Broker, topic: str, payload: [u8], qos: u8) {
     if payload.is_empty() {
         let found = ret_find(b, topic)
         if found is .Some(pair) {
@@ -816,6 +1060,7 @@ priv fn set_retained(mut b: Broker, topic: str, payload: [u8]) {
             let _ = old_p
             b.retained[entry].alive = false
             b.retained[entry].seq = 0
+            b.retained[entry].qos = 0
             b.ret_slot_free.push(entry)
             if b.ret_count > 0 {
                 b.ret_count -= 1
@@ -859,6 +1104,7 @@ priv fn set_retained(mut b: Broker, topic: str, payload: [u8]) {
         b.ret_next_seq += 1
         b.retained[entry].seq = b.ret_next_seq
         b.retained[entry].alive = true
+        b.retained[entry].qos = qos
         if b.ret_bytes >= old_bytes {
             b.ret_bytes -= old_bytes
         } else {
@@ -898,11 +1144,13 @@ priv fn set_retained(mut b: Broker, topic: str, payload: [u8]) {
             seq: 0,
             topic: topic.clone(),
             payload: payload.to_vec(),
+            qos: 0,
         })
     }
     b.ret_next_seq += 1
     b.retained[entry].alive = true
     b.retained[entry].seq = b.ret_next_seq
+    b.retained[entry].qos = qos
     b.ret_nodes[node].entry = .Some(entry)
     b.ret_count += 1
     b.ret_bytes += new_bytes
@@ -998,7 +1246,7 @@ priv fn ret_match_entries(b: Broker, filter: str) -> Vec<u64> {
     sorted
 }
 
-priv fn replay_retained(mut b: Broker, mut s: Session, filter: str) {
+priv fn replay_retained(mut b: Broker, mut s: Session, filter: str, granted: u8, now: u64) {
     if s.closing {
         return
     }
@@ -1010,23 +1258,34 @@ priv fn replay_retained(mut b: Broker, mut s: Session, filter: str) {
         let id = ids[i]
         let topic = b.retained[id].topic.clone()
         let payload = b.retained[id].payload.clone()
+        let stored_qos = b.retained[id].qos
+        let delivery_qos = if stored_qos < granted { stored_qos } else { granted }
         let msg = alloc_message(mut b, move topic, move payload)
-        emit_msg_checked(mut b, mut s, msg, true, false)
+        if delivery_qos == 0 {
+            emit_msg_checked(mut b, mut s, msg, true, false)
+        } else {
+            emit_qos1(mut b, mut s, msg, true, false, now)
+            // Retained replay is exempt from max_stored_bytes; bound waiting for QoS 1 by max_outbox.
+            if s.waiting_bytes > b.limits.max_outbox {
+                s.closing = true
+            }
+        }
         release_message(mut b, msg)
     }
 }
 
 // ---- routing and timers ----
 
-/// Routes a queued message to matching live sessions; returns the match count for `self_slot`.
-priv fn route_message(mut b: Broker, msg_id: u64, self_slot: u64) -> u64 {
+/// Routes a queued message to matching live sessions; returns the matches for `self_slot`.
+priv fn route_message(mut b: Broker, msg_id: u64, self_slot: u64, pub_qos: u8, now: u64) -> Vec<MatchCount> {
     let counts = sub_match_counts(b, b.messages[msg_id].topic)
-    let self_count: u64 = 0
+    let self_matches: Vec<MatchCount> = []
     for i in 0..counts.len() {
         let slot = counts[i].slot
         let n = counts[i].count
+        let sub_qos = counts[i].qos
         if slot == self_slot {
-            self_count += n
+            self_matches.push(counts[i])
             continue
         }
         if slot >= b.sessions.len() || !b.sessions[slot].alive {
@@ -1035,15 +1294,20 @@ priv fn route_message(mut b: Broker, msg_id: u64, self_slot: u64) -> u64 {
         if !b.sessions[slot].connected || b.sessions[slot].closing {
             continue
         }
+        let delivery_qos = if pub_qos < sub_qos { pub_qos } else { sub_qos }
         let cl = take_slot(mut b, slot)
         let k = 0
         while k < n && !cl.closing {
-            emit_msg(mut b, mut cl, msg_id, false)
+            if delivery_qos == 0 {
+                emit_msg(mut b, mut cl, msg_id, false)
+            } else {
+                emit_qos1(mut b, mut cl, msg_id, false, true, now)
+            }
             k += 1
         }
         put_slot(mut b, slot, move cl)
     }
-    self_count
+    self_matches
 }
 
 priv fn keepalive_due(s: Session) -> u64 {
@@ -1056,7 +1320,15 @@ priv fn keepalive_due(s: Session) -> u64 {
 priv fn timer_less(a: TimerItem, b: TimerItem) -> bool {
     if a.due == b.due {
         if a.handle == b.handle {
-            a.token < b.token
+            if a.kind == b.kind {
+                if a.pid == b.pid {
+                    a.token < b.token
+                } else {
+                    a.pid < b.pid
+                }
+            } else {
+                a.kind < b.kind
+            }
         } else {
             a.handle < b.handle
         }
@@ -1113,7 +1385,7 @@ priv fn schedule_keepalive(mut b: Broker, mut s: Session) {
     s.timer_token = b.next_timer_token
     let due = keepalive_due(s)
     if due != NO_DEADLINE {
-        heap_push(mut b.timers, TimerItem { due: due, handle: s.handle, token: s.timer_token })
+        heap_push(mut b.timers, TimerItem { due: due, handle: s.handle, kind: 0, pid: 0, token: s.timer_token })
     }
 }
 
@@ -1122,14 +1394,26 @@ priv fn timer_valid(b: Broker, item: TimerItem) -> bool {
     if slot >= b.sessions.len() || !b.sessions[slot].alive {
         return false
     }
-    if b.sessions[slot].timer_token != item.token {
+    if !b.sessions[slot].connected || b.sessions[slot].closing {
         return false
     }
-    if !b.sessions[slot].connected || b.sessions[slot].closing || b.sessions[slot].keepalive == 0 {
+    if item.kind == 0 {
+        if b.sessions[slot].timer_token != item.token || b.sessions[slot].keepalive == 0 {
+            return false
+        }
+        let due = b.sessions[slot].last_packet_at + b.sessions[slot].keepalive.to_u64() * 1500
+        return due == item.due
+    }
+    if item.kind == 1 {
+        let idx = find_inflight(b.sessions[slot], item.pid)
+        if idx is .Some(i) {
+            let .Some(ii) = idx else { return false }
+            let e = b.sessions[slot].inflight[ii]
+            return e.token == item.token && e.due == item.due
+        }
         return false
     }
-    let due = b.sessions[slot].last_packet_at + b.sessions[slot].keepalive.to_u64() * 1500
-    due == item.due
+    false
 }
 
 priv fn clean_timers(mut b: Broker) {
@@ -1155,7 +1439,8 @@ pub fn deadline(mut b: Broker) -> u64 {
     }
 }
 
-/// Runs timers due at `now`: a client silent for 1.5x its keepalive is dropped and its will fires.
+/// Runs timers due at `now`: keepalive timeouts drop a client and fire its will;
+/// QoS 1 inflight timers append a DUP=1 copy and reschedule for `now + retry_ms`.
 pub fn tick(mut b: Broker, now: u64) {
     loop {
         clean_timers(mut b)
@@ -1168,12 +1453,38 @@ pub fn tick(mut b: Broker, now: u64) {
         }
         let popped = heap_pop(mut b.timers)
         let .Some(item) = popped else { break }
-        if timer_valid(b, item) {
+        if !timer_valid(b, item) {
+            continue
+        }
+        if item.kind == 0 {
             let removed = remove_session(mut b, item.handle)
             if removed is .Some(s) {
                 let .Some(sess) = removed else { continue }
-                fire_will(mut b, move sess)
+                fire_will(mut b, move sess, now)
             }
+        } else if item.kind == 1 {
+            let found = find_slot(b, item.handle)
+            if found is .None {
+                continue
+            }
+            let .Some(slot) = found else { continue }
+            let s = take_slot(mut b, slot)
+            let idx_opt = find_inflight(s, item.pid)
+            if idx_opt is .Some(i) {
+                let entry = s.inflight[i]
+                if entry.token == item.token && entry.due == item.due {
+                    b.next_timer_token += 1
+                    let token = b.next_timer_token
+                    let next_due = sat_add(now, retry_delay(b))
+                    s.inflight[i].due = next_due
+                    s.inflight[i].token = token
+                    push_qos1_frame(mut b, mut s, entry.msg, entry.retain, entry.pid, true, entry.logical)
+                    if !s.closing {
+                        heap_push(mut b.timers, TimerItem { due: next_due, handle: s.handle, kind: 1, pid: entry.pid, token: token })
+                    }
+                }
+            }
+            put_slot(mut b, slot, move s)
         }
     }
 }
@@ -1214,7 +1525,7 @@ priv fn process_inbox(mut b: Broker, mut s: Session, slot: u64, now: u64) {
                 match parsed {
                     .Ok { packet } => {
                         s.last_packet_at = now
-                        handle_packet(mut b, mut s, slot, move packet)
+                        handle_packet(mut b, mut s, slot, move packet, now)
                     },
                     .Malformed => {
                         s.closing = true
@@ -1233,7 +1544,7 @@ priv fn process_inbox(mut b: Broker, mut s: Session, slot: u64, now: u64) {
     }
 }
 
-priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Packet) {
+priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Packet, now: u64) {
     let max_outbox = b.limits.max_outbox
     match move packet {
         .Connect { client_id, clean, will, keepalive } => {
@@ -1270,7 +1581,7 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                     break
                 }
                 let .Some(os) = removed else { break }
-                fire_will(mut b, move os)
+                fire_will(mut b, move os, now)
             }
             s.client_id = cid
             s.connected = true
@@ -1289,14 +1600,23 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                 queue_puback(mut b, mut s, pkid)
             }
             if retain {
-                set_retained(mut b, topic, payload.view_of())
+                set_retained(mut b, topic, payload.view_of(), qos)
             }
             let msg = alloc_message(mut b, move topic, move payload)
-            let n = route_message(mut b, msg, slot)
-            let k = 0
-            while k < n && !s.closing {
-                emit_msg(mut b, mut s, msg, false)
-                k += 1
+            let self_matches = route_message(mut b, msg, slot, qos, now)
+            for mi in 0..self_matches.len() {
+                let n = self_matches[mi].count
+                let sub_qos = self_matches[mi].qos
+                let delivery_qos = if qos < sub_qos { qos } else { sub_qos }
+                let k = 0
+                while k < n && !s.closing {
+                    if delivery_qos == 0 {
+                        emit_msg(mut b, mut s, msg, false)
+                    } else {
+                        emit_qos1(mut b, mut s, msg, false, true, now)
+                    }
+                    k += 1
+                }
             }
             release_message(mut b, msg)
         },
@@ -1307,11 +1627,19 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
             }
             let codes: Vec<u8> = []
             let accepted: Vec<str> = []
+            let accepted_qos: Vec<u8> = []
             for req in move filters {
+                let grant: u8 = if req.qos > 1 { 1 } else { req.qos }
                 let existing = s.filters.contains(req.filter.clone())
                 if existing {
-                    codes.push(0)
+                    let idx_opt = filter_index(s, req.filter)
+                    if idx_opt is .Some(gi) {
+                        s.grants[gi] = grant
+                    }
+                    sub_update_qos(mut b, slot, req.filter, grant)
+                    codes.push(grant)
                     accepted.push(req.filter)
+                    accepted_qos.push(grant)
                     continue
                 }
                 let flen = req.filter.len()
@@ -1323,12 +1651,14 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                     codes.push(0x80)
                     continue
                 }
-                sub_insert(mut b, slot, req.filter)
+                sub_insert(mut b, slot, req.filter, grant)
                 b.sub_count += 1
                 b.stored += flen
                 s.filters.push(req.filter.clone())
+                s.grants.push(grant)
                 accepted.push(req.filter)
-                codes.push(0)
+                accepted_qos.push(grant)
+                codes.push(grant)
             }
             queue_suback(mut b, mut s, pkid, codes.view_of())
             for i in 0..accepted.len() {
@@ -1336,7 +1666,8 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                     break
                 }
                 let filter = accepted[i].clone()
-                replay_retained(mut b, mut s, filter)
+                let granted = accepted_qos[i]
+                replay_retained(mut b, mut s, filter, granted, now)
             }
             cap(mut s, max_outbox)
         },
@@ -1347,7 +1678,7 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
             }
             for i in 0..filters.len() {
                 let flen = filters[i].len()
-                let removed = remove_filter(mut s.filters, filters[i])
+                let removed = remove_filter_and_grant(mut s, filters[i])
                 if removed {
                     sub_remove(mut b, slot, filters[i])
                     if b.sub_count > 0 {
@@ -1362,10 +1693,25 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
             }
             queue_unsuback(mut b, mut s, pkid)
         },
-        .Puback { .. } => {
-            // Outbound QoS 1 is not implemented yet, so a valid PUBACK is just consumed.
+        .Puback { pkid } => {
             if !s.connected {
                 s.closing = true
+                return
+            }
+            let idx_opt = find_inflight(s, pkid)
+            if idx_opt is .Some(idx) {
+                let entry = s.inflight[idx]
+                let gone = s.inflight.try_remove(idx)
+                if gone is .None {
+                    return
+                }
+                if b.stored >= entry.logical {
+                    b.stored -= entry.logical
+                } else {
+                    b.stored = 0
+                }
+                release_message(mut b, entry.msg)
+                promote_waiting(mut b, mut s, now)
             }
         },
         .Pingreq => {
@@ -1383,12 +1729,24 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
     }
 }
 
-priv fn remove_filter(mut xs: Vec<str>, x: str) -> bool {
+priv fn filter_index(s: Session, x: str) -> Option<u64> {
+    for i in 0..s.filters.len() {
+        if s.filters[i] == x {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_filter_and_grant(mut s: Session, x: str) -> bool {
     let removed = false
     let i = 0
-    while i < xs.len() {
-        if xs[i] == x {
-            let _gone = xs.try_remove(i)
+    while i < s.filters.len() {
+        if s.filters[i] == x {
+            let _f = s.filters.try_remove(i)
+            if i < s.grants.len() {
+                let _g = s.grants.try_remove(i)
+            }
             removed = true
         } else {
             i += 1
@@ -1459,7 +1817,7 @@ test "subscribe matches wildcards and routes publishes" {
     let _ = take_out(mut b, 1)
     receive(mut b, 1, subscribe_pkt(5, "a/+/c", 2), 0)
     let suback = take_out(mut b, 1)
-    assert suback.view_of().eq(b"\x90\x03\x00\x05\x00")
+    assert suback.view_of().eq(b"\x90\x03\x00\x05\x01")
 
     assert open(mut b, 2, 0)
     receive(mut b, 2, connect_pkt("pub"), 0)
@@ -1483,13 +1841,13 @@ test "subscribe matches wildcards and routes publishes" {
     assert after.is_empty()
 }
 
-test "qos1 publish is acknowledged and delivered at qos0; qos2 closes" {
+test "qos1 publish is acknowledged and delivered at qos1; qos2 closes" {
     let b = new_broker()
     assert open(mut b, 1, 0)
     receive(mut b, 1, connect_pkt("sub"), 0)
     let _ = take_out(mut b, 1)
     receive(mut b, 1, subscribe_pkt(1, "t", 1), 0)
-    let _ = take_out(mut b, 1)
+    let _ = drain_out(mut b, 1)
 
     assert open(mut b, 2, 0)
     receive(mut b, 2, connect_pkt("pub"), 0)
@@ -1498,7 +1856,8 @@ test "qos1 publish is acknowledged and delivered at qos0; qos2 closes" {
     let ack = take_out(mut b, 2)
     assert ack.view_of().eq(b"\x40\x02\x00\x09")
     let got = take_out(mut b, 1)
-    assert got.view_of().eq(b"\x30\x04\x00\x01tx")
+    assert got.view_of().eq(b"\x32\x06\x00\x01t\x00\x01x")
+    let _ = drain_out(mut b, 1)
 
     receive(mut b, 2, b"\x34\x06\x00\x01t\x00\x0ax", 0)
     assert is_closing(b, 2)
@@ -1758,6 +2117,75 @@ priv fn publish_retain_pkt(topic: str, payload: str, retain: bool) -> std.bytes.
     let out = publish_pkt(topic, payload)
     out.set(0, if retain { 0x31 } else { 0x30 })
     out
+}
+
+priv fn publish_qos1_pkt(topic: str, payload: str, pkid: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x32)
+    push_remaining(mut out, 2 + topic.len() + 2 + payload.len())
+    out.push_u16_be(topic.len().to_u16())
+    out.push_str(topic)
+    out.push_u16_be(pkid)
+    out.push_str(payload)
+    out
+}
+
+priv fn publish_qos1_retain_pkt(topic: str, payload: str, pkid: u16) -> std.bytes.Bytes {
+    let out = publish_qos1_pkt(topic, payload, pkid)
+    out.set(0, 0x33)
+    out
+}
+
+/// CONNECT with clean session on and a will of the given QoS (0/1/2) and retain flag.
+priv fn connect_will_qos_pkt(id: str, wtopic: str, wpayload: str, wqos: u8, retain: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let flags: u8 = 0x02 | 0x04 | ((wqos & 3) << 3)
+    if retain {
+        flags |= 0x20
+    }
+    let remaining = 12 + id.len() + 2 + wtopic.len() + 2 + wpayload.len()
+    out.push_byte(0x10)
+    push_remaining(mut out, remaining)
+    out.push_u16_be(4)
+    out.push_str("MQTT")
+    out.push_byte(4)
+    out.push_byte(flags)
+    out.push_u16_be(60)
+    out.push_u16_be(id.len().to_u16())
+    out.push_str(id)
+    out.push_u16_be(wtopic.len().to_u16())
+    out.push_str(wtopic)
+    out.push_u16_be(wpayload.len().to_u16())
+    out.push_str(wpayload)
+    out
+}
+
+priv fn sub_code_qos(mut b: Broker, handle: u64, pkid: u16, filter: str, qos: u8) -> u8 {
+    receive(mut b, handle, subscribe_pkt(pkid, filter, qos), 0)
+    let out = drain_out(mut b, handle)
+    assert out.len() >= 5
+    out.view_of()[4]
+}
+
+priv fn count_publish_frames(data: [u8], want_qos: u8) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    buf.push_bytes(data)
+    let n: u64 = 0
+    loop {
+        if buf.is_empty() {
+            break
+        }
+        match peek_frame(buf.view_of(), MAX_PACKET) {
+            .Ready { kind, total, .. } => {
+                if (kind & 0xF0) == 0x30 && ((kind >> 1) & 3) == want_qos {
+                    n += 1
+                }
+                buf.consume(total)
+            },
+            _ => break,
+        }
+    }
+    n
 }
 
 priv fn subscribe_pkt(pkid: u16, filter: str, qos: u8) -> std.bytes.Bytes {
@@ -2787,4 +3215,452 @@ test "exact filter retained replay is exempt from stored cap but still bounded b
     assert is_closing(c, 2)
     let out2 = take_out(mut c, 2)
     assert out2.len() == 13 // SUBACK 5 + retained PUBLISH 8 appended before max_outbox closes
+}
+
+// ---- P1c QoS 1 tests ----
+
+test "suback grants min(requested, 1), replaces qos, and delivers min(pub, sub)" {
+    let b = new_broker()
+    open_connected(mut b, 1, "sub")
+    assert sub_code_qos(mut b, 1, 1, "q0", 0) == 0
+    assert sub_code_qos(mut b, 1, 2, "q1", 1) == 1
+    assert sub_code_qos(mut b, 1, 3, "q2", 2) == 1
+    receive(mut b, 1, subscribe_pkt(4, "raw", 2), 0)
+    let raw_suback = drain_out(mut b, 1)
+    assert raw_suback.view_of().eq(b"\x90\x03\x00\x04\x01")
+
+    open_connected(mut b, 2, "pub")
+    // QoS 1 publish to a QoS 0 subscriber is downgraded.
+    receive(mut b, 2, publish_qos1_pkt("q0", "m", 10), 0)
+    let a0 = drain_out(mut b, 2)
+    assert a0.view_of().eq(b"\x40\x02\x00\x0a")
+    let f0 = drain_out(mut b, 1)
+    assert f0.view_of().eq(b"\x30\x05\x00\x02q0m")
+
+    // QoS 0 publish to a QoS 1 subscriber stays QoS 0.
+    receive(mut b, 2, publish_pkt("q1", "m"), 0)
+    let f1 = drain_out(mut b, 1)
+    assert f1.view_of().eq(b"\x30\x05\x00\x02q1m")
+
+    // QoS 1 to QoS 1 arrives as QoS 1 with a packet id.
+    receive(mut b, 2, publish_qos1_pkt("q1", "m", 11), 0)
+    let _ = drain_out(mut b, 2)
+    let f2 = drain_out(mut b, 1)
+    assert f2.view_of().eq(b"\x32\x07\x00\x02q1\x00\x01m")
+    receive(mut b, 1, b"\x40\x02\x00\x01", 0)
+    assert drain_out(mut b, 1).is_empty()
+
+    // Re-subscribing the same filter replaces its granted QoS (and replays retained).
+    assert sub_code_qos(mut b, 1, 5, "q1", 0) == 0
+    receive(mut b, 2, publish_qos1_pkt("q1", "m", 12), 0)
+    let _ = drain_out(mut b, 2)
+    let f3 = drain_out(mut b, 1)
+    assert f3.view_of().eq(b"\x30\x05\x00\x02q1m")
+    assert sub_code_qos(mut b, 1, 6, "q1", 2) == 1
+    receive(mut b, 2, publish_qos1_pkt("q1", "m", 13), 0)
+    let _ = drain_out(mut b, 2)
+    let f4 = drain_out(mut b, 1)
+    assert f4.view_of().eq(b"\x32\x07\x00\x02q1\x00\x02m")
+    receive(mut b, 1, b"\x40\x02\x00\x02", 0)
+
+    // Overlapping subscriptions each receive a copy at their own granted QoS.
+    open_connected(mut b, 3, "mix")
+    assert sub_code_qos(mut b, 3, 1, "m/#", 0) == 0
+    assert sub_code_qos(mut b, 3, 2, "m/+", 1) == 1
+    receive(mut b, 2, publish_qos1_pkt("m/a", "hi", 14), 0)
+    let _ = drain_out(mut b, 2)
+    let mixed = drain_out(mut b, 3)
+    assert count_publish_frames(mixed.view_of(), 0) == 1
+    assert count_publish_frames(mixed.view_of(), 1) == 1
+    assert mixed.len() == 9 + 11
+}
+
+test "qos1 outbound packet ids allocate, skip inflight ids, wrap and reuse" {
+    let limits = Limits { max_inflight: 2, retry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_connected(mut b, 1, "sub")
+    assert sub_code_qos(mut b, 1, 1, "t", 1) == 1
+    open_connected(mut b, 2, "pub")
+    let slot = find_slot(b, 1) ?? 999
+    // Force the counter to the top of the range: the next id is 65535, then wraps to 1.
+    b.sessions[slot].next_pid = 65535
+    receive(mut b, 2, publish_qos1_pkt("t", "a", 5), 0)
+    let _ = drain_out(mut b, 2)
+    let f1 = drain_out(mut b, 1)
+    assert f1.view_of().eq(b"\x32\x06\x00\x01t\xff\xffa")
+    receive(mut b, 1, b"\x40\x02\xff\xff", 0)
+    assert drain_out(mut b, 1).is_empty()
+
+    receive(mut b, 2, publish_qos1_pkt("t", "a", 6), 0)
+    let _ = drain_out(mut b, 2)
+    let f2 = drain_out(mut b, 1)
+    assert f2.view_of().eq(b"\x32\x06\x00\x01t\x00\x01a")
+    receive(mut b, 2, publish_qos1_pkt("t", "b", 7), 0)
+    let _ = drain_out(mut b, 2)
+    let f3 = drain_out(mut b, 1)
+    assert f3.view_of().eq(b"\x32\x06\x00\x01t\x00\x02b")
+
+    // Ack pid 1, then point next_pid at busy pid 2: allocation must skip to 3.
+    receive(mut b, 1, b"\x40\x02\x00\x01", 0)
+    b.sessions[slot].next_pid = 2
+    receive(mut b, 2, publish_qos1_pkt("t", "c", 8), 0)
+    let _ = drain_out(mut b, 2)
+    let f4 = drain_out(mut b, 1)
+    assert f4.view_of().eq(b"\x32\x06\x00\x01t\x00\x03c")
+    receive(mut b, 1, b"\x40\x02\x00\x02", 0)
+    receive(mut b, 1, b"\x40\x02\x00\x03", 0)
+    assert drain_out(mut b, 1).is_empty()
+}
+
+test "inflight window waits FIFO and promotes on PUBACK; unknown and duplicate PUBACK ignored" {
+    let limits = Limits { max_inflight: 2, retry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_connected(mut b, 1, "sub")
+    assert sub_code_qos(mut b, 1, 1, "w", 1) == 1
+    open_connected(mut b, 2, "pub")
+    for i in 0..4 {
+        receive(mut b, 2, publish_qos1_pkt("w", "m${i}", (10 + i).to_u16()), 0)
+    }
+    let acks = drain_out(mut b, 2)
+    assert acks.len() == 16
+
+    let first_two = drain_out(mut b, 1)
+    let want_first = std.bytes.Bytes.new()
+    push_publish_qos1(mut want_first, "w", b"m0", false, .Fresh, 1)
+    push_publish_qos1(mut want_first, "w", b"m1", false, .Fresh, 2)
+    assert first_two.view_of().eq(want_first.view_of())
+    assert drain_out(mut b, 1).is_empty()
+
+    // Unknown PUBACKs are ignored: the window stays full and accounting is untouched.
+    let before = stored_bytes(b)
+    receive(mut b, 1, b"\x40\x02\x03\xe7", 0)
+    receive(mut b, 1, b"\x40\x02\x03\xe7", 0)
+    assert drain_out(mut b, 1).is_empty()
+    assert stored_bytes(b) == before
+
+    // Acking pid 1 promotes m2 as pid 3 (window full again with 2, 3).
+    receive(mut b, 1, b"\x40\x02\x00\x01", 0)
+    let f2 = drain_out(mut b, 1)
+    let want2 = std.bytes.Bytes.new()
+    push_publish_qos1(mut want2, "w", b"m2", false, .Fresh, 3)
+    assert f2.view_of().eq(want2.view_of())
+
+    // Duplicate PUBACK for pid 1 must not free a second slot: m3 stays waiting.
+    receive(mut b, 1, b"\x40\x02\x00\x01", 0)
+    assert drain_out(mut b, 1).is_empty()
+
+    // Acking pid 2 promotes the last waiter m3 as pid 4.
+    receive(mut b, 1, b"\x40\x02\x00\x02", 0)
+    let f3 = drain_out(mut b, 1)
+    let want3 = std.bytes.Bytes.new()
+    push_publish_qos1(mut want3, "w", b"m3", false, .Fresh, 4)
+    assert f3.view_of().eq(want3.view_of())
+    assert drain_out(mut b, 1).is_empty()
+
+    receive(mut b, 1, b"\x40\x02\x00\x03", 0)
+    receive(mut b, 1, b"\x40\x02\x00\x04", 0)
+    assert stored_bytes(b) == 7 // sub3 + filter1 + pub3
+}
+
+test "qos1 retransmits DUP=1 with the same pid, reschedules, stops on PUBACK and drops stale timers" {
+    let limits = Limits { max_inflight: 1, retry_ms: 100, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_connected(mut b, 1, "sub")
+    assert sub_code_qos(mut b, 1, 1, "rt", 1) == 1
+    open_connected(mut b, 2, "pub")
+    receive(mut b, 2, publish_qos1_pkt("rt", "p1", 11), 1000)
+    let ack = drain_out(mut b, 2)
+    assert ack.view_of().eq(b"\x40\x02\x00\x0b")
+    let f1 = drain_out(mut b, 1)
+    let want1 = std.bytes.Bytes.new()
+    push_publish_qos1(mut want1, "rt", b"p1", false, .Fresh, 1)
+    assert f1.view_of().eq(want1.view_of())
+    assert deadline(mut b) == 1100
+    tick(mut b, 1099)
+    assert drain_out(mut b, 1).is_empty()
+
+    tick(mut b, 1100)
+    let f2 = drain_out(mut b, 1)
+    let want2 = std.bytes.Bytes.new()
+    push_publish_qos1(mut want2, "rt", b"p1", false, .Duplicate, 1)
+    assert f2.view_of().eq(want2.view_of())
+    assert deadline(mut b) == 1200
+    tick(mut b, 1199)
+    assert drain_out(mut b, 1).is_empty()
+    tick(mut b, 1200)
+    let f3 = drain_out(mut b, 1)
+    assert f3.view_of().eq(want2.view_of())
+    assert deadline(mut b) == 1300
+
+    // PUBACK at 1205 removes the entry and makes the 1300 timer stale.
+    receive(mut b, 1, b"\x40\x02\x00\x01", 1205)
+    assert drain_out(mut b, 1).is_empty()
+    assert deadline(mut b) == 91000
+    tick(mut b, 1300)
+    assert drain_out(mut b, 1).is_empty() && has(b, 1)
+
+    // A fresh delivery gets a new pid and its own timer; the old stale timer cannot fire it.
+    receive(mut b, 2, publish_qos1_pkt("rt", "p2", 12), 1400)
+    let _ = drain_out(mut b, 2)
+    let f4 = drain_out(mut b, 1)
+    let want4 = std.bytes.Bytes.new()
+    push_publish_qos1(mut want4, "rt", b"p2", false, .Fresh, 2)
+    assert f4.view_of().eq(want4.view_of())
+    assert deadline(mut b) == 1500
+    receive(mut b, 1, b"\x40\x02\x00\x02", 1450)
+    assert drain_out(mut b, 1).is_empty()
+    tick(mut b, 1500)
+    assert drain_out(mut b, 1).is_empty() && has(b, 1)
+    assert deadline(mut b) == 91400
+}
+
+test "timer heap mixes keepalive and multiple retransmit timers" {
+    let limits = Limits { max_inflight: 2, retry_ms: 1000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_ka_pkt("sub", 5), 0)
+    let _ = drain_out(mut b, 1)
+    assert sub_code_qos(mut b, 1, 1, "k", 1) == 1
+    open_connected(mut b, 2, "pub")
+
+    receive(mut b, 2, publish_qos1_pkt("k", "a", 1), 1000)
+    let _ = drain_out(mut b, 2)
+    receive(mut b, 2, publish_qos1_pkt("k", "b", 2), 1500)
+    let _ = drain_out(mut b, 2)
+    let firsts = drain_out(mut b, 1)
+    assert count_publish_frames(firsts.view_of(), 1) == 2
+    assert deadline(mut b) == 2000
+
+    tick(mut b, 2000)
+    let r0 = drain_out(mut b, 1)
+    assert count_publish_frames(r0.view_of(), 1) == 1
+    assert deadline(mut b) == 2500
+    tick(mut b, 2500)
+    let r1 = drain_out(mut b, 1)
+    assert count_publish_frames(r1.view_of(), 1) == 1
+    assert deadline(mut b) == 3000
+    tick(mut b, 3000)
+    let r2 = drain_out(mut b, 1)
+    assert count_publish_frames(r2.view_of(), 1) == 1
+    assert deadline(mut b) == 3500
+    tick(mut b, 3500)
+    let _ = drain_out(mut b, 1)
+    assert deadline(mut b) == 4000
+
+    // A PINGREQ refreshes the keepalive; both retransmissions are acked at 4100.
+    receive(mut b, 1, b"\xc0\x00", 4000)
+    assert drain_out(mut b, 1).view_of().eq(b"\xd0\x00")
+    receive(mut b, 1, b"\x40\x02\x00\x01", 4100)
+    receive(mut b, 1, b"\x40\x02\x00\x02", 4100)
+    assert drain_out(mut b, 1).is_empty()
+    tick(mut b, 4500)
+    assert drain_out(mut b, 1).is_empty() && has(b, 1)
+
+    // Only keepalive deadlines remain: sub (5s keepalive -> 7500ms from 4100) then pub.
+    assert deadline(mut b) == 11600
+    tick(mut b, 11599)
+    assert has(b, 1) && has(b, 2)
+    tick(mut b, 11600)
+    assert !has(b, 1) && has(b, 2)
+    assert deadline(mut b) == 91500
+}
+
+test "retained messages keep publish qos and replay at min(stored, granted)" {
+    let b = new_broker()
+    open_connected(mut b, 1, "pub")
+    receive(mut b, 1, publish_qos1_retain_pkt("r/1", "rv", 7), 0)
+    let ack = drain_out(mut b, 1)
+    assert ack.view_of().eq(b"\x40\x02\x00\x07")
+    let found = ret_find(b, "r/1")
+    assert found is .Some(_)
+    let .Some(pair) = found else { return }
+    assert b.retained[pair.1].qos == 1
+
+    open_connected(mut b, 2, "sub1")
+    receive(mut b, 2, subscribe_pkt(1, "r/#", 1), 0)
+    let out1 = drain_out(mut b, 2)
+    let want1 = std.bytes.Bytes.new()
+    push_suback(mut want1, 1, b"\x01")
+    push_publish_qos1(mut want1, "r/1", b"rv", true, .Fresh, 1)
+    assert out1.view_of().eq(want1.view_of())
+    receive(mut b, 2, b"\x40\x02\x00\x01", 0)
+
+    open_connected(mut b, 3, "sub0")
+    receive(mut b, 3, subscribe_pkt(2, "r/#", 0), 0)
+    let out0 = drain_out(mut b, 3)
+    let want0 = std.bytes.Bytes.new()
+    push_suback(mut want0, 2, b"\x00")
+    push_publish(mut want0, "r/1", b"rv", true)
+    assert out0.view_of().eq(want0.view_of())
+
+    // Stored QoS 0 replayed to a QoS 1 subscriber stays QoS 0 with retain=1.
+    receive(mut b, 1, publish_retain_pkt("r/0", "v", true), 0)
+    let _ = drain_out(mut b, 1)
+    open_connected(mut b, 4, "sub_q0")
+    receive(mut b, 4, subscribe_pkt(3, "r/0", 2), 0)
+    let out2 = drain_out(mut b, 4)
+    let want2 = std.bytes.Bytes.new()
+    push_suback(mut want2, 3, b"\x01")
+    push_publish(mut want2, "r/0", b"v", true)
+    assert out2.view_of().eq(want2.view_of())
+
+    receive(mut b, 1, publish_retain_pkt("r/1", "", true), 0)
+    assert ret_find(b, "r/1").is_none()
+}
+
+test "will qos 1 and 2 are capped at 1 and delivered at min(will, granted)" {
+    let b = new_broker()
+    open_connected(mut b, 1, "watch")
+    assert sub_code_qos(mut b, 1, 1, "will/#", 1) == 1
+
+    // Will QoS 1 -> QoS 1 live delivery.
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_will_qos_pkt("v1", "will/x", "bye", 1, false), 0)
+    let _ = drain_out(mut b, 2)
+    closed(mut b, 2, 0)
+    let w1 = drain_out(mut b, 1)
+    let want1 = std.bytes.Bytes.new()
+    push_publish_qos1(mut want1, "will/x", b"bye", false, .Fresh, 1)
+    assert w1.view_of().eq(want1.view_of())
+    receive(mut b, 1, b"\x40\x02\x00\x01", 0)
+
+    // Will QoS 2 is accepted and capped at 1.
+    assert open(mut b, 3, 0)
+    receive(mut b, 3, connect_will_qos_pkt("v2", "will/x", "bye", 2, false), 0)
+    let _ = drain_out(mut b, 3)
+    closed(mut b, 3, 0)
+    let w2 = drain_out(mut b, 1)
+    let want2 = std.bytes.Bytes.new()
+    push_publish_qos1(mut want2, "will/x", b"bye", false, .Fresh, 2)
+    assert w2.view_of().eq(want2.view_of())
+    receive(mut b, 1, b"\x40\x02\x00\x02", 0)
+
+    // Will QoS 0 to a QoS 1 subscriber is delivered at QoS 0.
+    assert open(mut b, 4, 0)
+    receive(mut b, 4, connect_will_qos_pkt("v3", "will/x", "zero", 0, false), 0)
+    let _ = drain_out(mut b, 4)
+    closed(mut b, 4, 0)
+    let w0 = drain_out(mut b, 1)
+    let want0 = std.bytes.Bytes.new()
+    push_publish(mut want0, "will/x", b"zero", false)
+    assert w0.view_of().eq(want0.view_of())
+
+    // Retained will QoS 1 is stored at QoS 1 and replayed with retain=1.
+    assert open(mut b, 5, 0)
+    receive(mut b, 5, connect_will_qos_pkt("v4", "will/r", "last", 1, true), 0)
+    let _ = drain_out(mut b, 5)
+    closed(mut b, 5, 0)
+    let wr = drain_out(mut b, 1)
+    let wantr = std.bytes.Bytes.new()
+    push_publish_qos1(mut wantr, "will/r", b"last", false, .Fresh, 3)
+    assert wr.view_of().eq(wantr.view_of())
+    receive(mut b, 1, b"\x40\x02\x00\x03", 0)
+    let found = ret_find(b, "will/r")
+    assert found is .Some(_)
+    let .Some(pair) = found else { return }
+    assert b.retained[pair.1].qos == 1
+
+    open_connected(mut b, 6, "late")
+    receive(mut b, 6, subscribe_pkt(4, "will/r", 1), 0)
+    let replay = drain_out(mut b, 6)
+    let want_replay = std.bytes.Bytes.new()
+    push_suback(mut want_replay, 4, b"\x01")
+    push_publish_qos1(mut want_replay, "will/r", b"last", true, .Fresh, 1)
+    assert replay.view_of().eq(want_replay.view_of())
+}
+
+test "qos1 unacked accounting counts logical bytes once through outbox, inflight, PUBACK and close" {
+    let limits = Limits { max_inflight: 1, retry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_connected(mut b, 1, "s")
+    assert sub_code_qos(mut b, 1, 1, "t", 1) == 1
+    open_connected(mut b, 2, "p")
+    assert stored_bytes(b) == 3
+
+    // One QoS 1 delivery ("t"/"a" = 8 logical bytes).
+    receive(mut b, 2, publish_qos1_pkt("t", "a", 9), 0)
+    assert stored_bytes(b) == 3 + 4 + 8
+    let pb1 = drain_out(mut b, 2)
+    assert pb1.len() == 4 && stored_bytes(b) == 11
+    let f1 = drain_out(mut b, 1)
+    assert f1.len() == 8 && stored_bytes(b) == 11
+    receive(mut b, 1, b"\x40\x02\x00\x01", 0)
+    assert stored_bytes(b) == 3 && drain_out(mut b, 1).is_empty()
+
+    // Second delivery occupies the window, third waits FIFO: both charged once.
+    receive(mut b, 2, publish_qos1_pkt("t", "b", 10), 0)
+    assert stored_bytes(b) == 3 + 4 + 8
+    let pb2 = drain_out(mut b, 2)
+    assert pb2.len() == 4 && stored_bytes(b) == 11
+    let f2 = drain_out(mut b, 1)
+    assert f2.len() == 8 && stored_bytes(b) == 11
+    receive(mut b, 2, publish_qos1_pkt("t", "c", 11), 0)
+    assert stored_bytes(b) == 11 + 8 + 4
+    let pb3 = drain_out(mut b, 2)
+    assert pb3.len() == 4 && stored_bytes(b) == 19
+    assert drain_out(mut b, 1).is_empty()
+
+    // Closing with one inflight and one waiting entry releases all references and bytes.
+    closed(mut b, 1, 0)
+    assert stored_bytes(b) == 1
+    for i in 0..b.messages.len() {
+        assert !b.messages[i].alive
+    }
+    closed(mut b, 2, 0)
+    assert stored_bytes(b) == 0
+}
+
+test "qos1 stored cap, retained replay exemption and outbox cap on retransmission" {
+    let limits = Limits { max_inflight: 1, retry_ms: 100, max_stored_bytes: 15, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_connected(mut b, 1, "s")
+    assert sub_code_qos(mut b, 1, 1, "t", 1) == 1
+    open_connected(mut b, 2, "p")
+    assert stored_bytes(b) == 3
+    receive(mut b, 2, publish_qos1_pkt("t", "a", 1), 0)
+    let _ = drain_out(mut b, 2)
+    let f = drain_out(mut b, 1)
+    assert f.len() == 8 && stored_bytes(b) == 11
+
+    // The next QoS 1 delivery (8 logical bytes, with the publisher PUBACK queued) exceeds 15:
+    // mark closing and append nothing.
+    let before = stored_bytes(b)
+    receive(mut b, 2, publish_qos1_pkt("t", "b", 2), 0)
+    let _ = drain_out(mut b, 2)
+    assert is_closing(b, 1) && stored_bytes(b) == before
+    assert drain_out(mut b, 1).is_empty()
+    closed(mut b, 1, 0)
+    assert stored_bytes(b) == 1
+
+    // Outbox cap applies to retransmission frames: first fits exactly, DUP copy closes.
+    let olim = Limits { max_inflight: 1, retry_ms: 100, max_outbox: 8, ..Limits.standard() }
+    let c = Broker.new(olim, test_seed())
+    open_connected(mut c, 1, "s")
+    assert sub_code_qos(mut c, 1, 1, "t", 1) == 1
+    open_connected(mut c, 2, "p")
+    receive(mut c, 2, publish_qos1_pkt("t", "a", 3), 0)
+    let _ = drain_out(mut c, 2)
+    assert !is_closing(c, 1)
+    tick(mut c, 100)
+    assert is_closing(c, 1)
+    let frames = take_out(mut c, 1)
+    assert frames.len() == 16
+
+    // Retained QoS 1 replay is exempt from max_stored_bytes but still counts logical bytes.
+    let rlim = Limits { max_inflight: 1, retry_ms: 60000, max_stored_bytes: 9, max_retained: 100, max_retained_bytes: 1000, ..Limits.standard() }
+    let r = Broker.new(rlim, test_seed())
+    open_connected(mut r, 1, "p")
+    receive(mut r, 1, publish_qos1_retain_pkt("t", "abc", 7), 0)
+    let _ = drain_out(mut r, 1)
+    assert stored_bytes(r) == 5
+    open_connected(mut r, 2, "s")
+    assert stored_bytes(r) == 6
+    receive(mut r, 2, subscribe_pkt(1, "t", 1), 0)
+    assert !is_closing(r, 2)
+    assert stored_bytes(r) == 6 + 1 + 5 + 10 // ids/filter + SUBACK + retained logical 10
+    let out = drain_out(mut r, 2)
+    assert out.len() == 15
+    assert stored_bytes(r) == 17
+    receive(mut r, 2, b"\x40\x02\x00\x01", 0)
+    assert stored_bytes(r) == 7
 }

@@ -4,11 +4,12 @@ namespace tio
 /// Largest accepted remaining length; a larger packet closes the connection.
 pub const MAX_PACKET: u64 = 1048576
 
-/// CONNECT will message.
+/// CONNECT will message; `qos` is capped at 1 (the highest outbound QoS supported).
 pub struct Will {
     pub topic: str
     pub payload: Vec<u8>
     pub retain: bool
+    pub qos: u8
 }
 
 /// One requested subscription from SUBSCRIBE.
@@ -103,6 +104,28 @@ pub fn push_publish(mut out: std.bytes.Bytes, topic: str, payload: [u8], retain:
     push_remaining(mut out, 2 + topic.len() + payload.len())
     out.push_u16_be(topic.len().to_u16())
     out.push_str(topic)
+    out.push_bytes(payload)
+}
+
+/// Whether an outbound QoS 1 PUBLISH is a first send or a retransmission.
+@derive(Copy)
+pub enum Qos1Dup {
+    Fresh
+    Duplicate
+}
+
+/// An outbound QoS 1 PUBLISH with packet id `pkid` (fixed header 0x32, DUP -> 0x3A, retain +1).
+pub fn push_publish_qos1(mut out: std.bytes.Bytes, topic: str, payload: [u8], retain: bool, duplicate: Qos1Dup, pkid: u16) {
+    let dup = match duplicate {
+        .Duplicate => true,
+        .Fresh => false,
+    }
+    let kind: u8 = 0x32 | if dup { 0x08 } else { 0x00 } | if retain { 0x01 } else { 0x00 }
+    out.push_byte(kind)
+    push_remaining(mut out, 2 + topic.len() + 2 + payload.len())
+    out.push_u16_be(topic.len().to_u16())
+    out.push_str(topic)
+    out.push_u16_be(pkid)
     out.push_bytes(payload)
 }
 
@@ -305,7 +328,8 @@ priv fn parse_connect(flags: u8, body: [u8]) -> Packet fails { ParseError } {
         }
         let (wpayload, w2) = read_bin(body, w1)?
         at = w2
-        .Some(Will { topic: wtopic, payload: wpayload, retain: will_retain })
+        let capped_qos = if will_qos > 1 { 1 } else { will_qos }
+        .Some(Will { topic: wtopic, payload: wpayload, retain: will_retain, qos: capped_qos })
     } else {
         .None
     }
@@ -471,7 +495,17 @@ test "CONNECT parses client id, clean session and will" {
     let p3 = parse_packet(0x10, will_body)?
     assert match p3 {
         .Connect { client_id, clean, will, .. } => match will {
-            .Some(w) => client_id == "c2" && !clean && w.topic == "w/t" && w.payload.len() == 3 && w.retain,
+            .Some(w) => client_id == "c2" && !clean && w.topic == "w/t" && w.payload.len() == 3 && w.retain && w.qos == 1,
+            .None => false,
+        },
+        _ => false,
+    }
+    // Will QoS 2 is accepted and capped at 1.
+    let will_q2 = b"\x00\x04MQTT\x04\x16\x00\x3c\x00\x02c3\x00\x03w/t\x00\x01x"
+    let p4 = parse_packet(0x10, will_q2)?
+    assert match p4 {
+        .Connect { will, .. } => match will {
+            .Some(w) => w.qos == 1,
             .None => false,
         },
         _ => false,
@@ -575,6 +609,12 @@ test "server packets encode" {
     out.clear()
     push_publish(mut out, "a/b", b"", true)
     assert out.view_of().eq(b"\x31\x05\x00\x03a/b")
+    out.clear()
+    push_publish_qos1(mut out, "a/b", b"hi", false, .Fresh, 1)
+    assert out.view_of().eq(b"\x32\x09\x00\x03a/b\x00\x01hi")
+    out.clear()
+    push_publish_qos1(mut out, "a/b", b"", true, .Duplicate, 258)
+    assert out.view_of().eq(b"\x3b\x07\x00\x03a/b\x01\x02")
     out.clear()
     push_puback(mut out, 258)
     assert out.view_of().eq(b"\x40\x02\x01\x02")
