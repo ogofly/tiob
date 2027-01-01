@@ -1,0 +1,265 @@
+/// Deterministic random stepping of the pure broker kernel.
+/// Same seed and inputs must produce byte-identical outputs (no hidden clock, state or randomness).
+namespace tio
+
+@derive(Copy)
+priv struct Rng {
+    s: u64
+}
+
+priv fn Rng.next(mut r: Rng) -> u64 {
+    r.s ^= r.s << 13
+    r.s ^= r.s >> 7
+    r.s ^= r.s << 17
+    r.s
+}
+
+priv fn fuzz_run(seed: u64) -> std.bytes.Bytes {
+    let r = Rng { s: seed }
+    let b = Broker.new(Limits.standard(), test_seed())
+    let trace = std.bytes.Bytes.new()
+    for h in 1..=4 {
+        assert open(mut b, h, 0)
+    }
+    for step in 0..400 {
+        let h = 1 + r.next() % 4
+        if !has(b, h) {
+            let _opened = open(mut b, h, step)
+        } else {
+            let pkt = fuzz_packet(mut r, step)
+            if r.next() % 2 == 0 {
+                receive(mut b, h, pkt.view_of(), step)
+            } else {
+                let cut = r.next() % (pkt.len() + 1)
+                receive(mut b, h, pkt.view_range(0, cut), step)
+                receive(mut b, h, pkt.view_range(cut, pkt.len()), step)
+            }
+        }
+        // Act like the runtime: drain outputs, report writes, close what the kernel wants closed.
+        for hh in 1..=4 {
+            if has(b, hh) {
+                let out = take_out(mut b, hh)
+                if !out.is_empty() {
+                    trace.push_byte(0xFE)
+                    trace.push_byte(hh.to_u8())
+                    trace.push_bytes(out.view_of())
+                    wrote(mut b, hh, out.len(), step)
+                }
+                if is_closing(b, hh) {
+                    trace.push_byte(0xFF)
+                    trace.push_byte(hh.to_u8())
+                    closed(mut b, hh, step)
+                }
+            }
+        }
+    }
+    trace
+}
+
+priv fn fuzz_packet(mut r: Rng, step: u64) -> std.bytes.Bytes {
+    let ids: Vec<str> = ["c1", "c2", "c3", "dup"]
+    let filters: Vec<str> = ["a/#", "a/+/c", "a/b", "$$SYS/#", "x/y"]
+    let topics: Vec<str> = ["a", "a/b", "a/b/c", "a/x/c", "$$SYS/1", "x/y"]
+    let op = r.next() % 9
+    if op == 0 {
+        connect_pkt(ids[(r.next() % ids.len())])
+    } else if op == 1 {
+        let pkid = (1 + r.next() % 5).to_u16()
+        let qos = (r.next() % 3).to_u8()
+        subscribe_pkt(pkid, filters[(r.next() % filters.len())], qos)
+    } else if op == 2 {
+        let payload = "p${step}"
+        publish_pkt(topics[(r.next() % topics.len())], payload)
+    } else if op == 3 {
+        let payload = if r.next() % 3 == 0 { "" } else { "r${step}" }
+        let retain = r.next() % 2 == 0
+        publish_retain_pkt(topics[(r.next() % topics.len())], payload, retain)
+    } else if op == 4 {
+        let pkid = (1 + r.next() % 5).to_u16()
+        unsubscribe_pkt(pkid, filters[(r.next() % filters.len())])
+    } else if op == 5 {
+        let out = std.bytes.Bytes.new()
+        out.push_byte(0xC0)
+        out.push_byte(0)
+        out
+    } else if op == 6 {
+        let out = std.bytes.Bytes.new()
+        out.push_byte(0xE0)
+        out.push_byte(0)
+        out
+    } else if op == 7 {
+        // Garbage or a truncated packet.
+        let out = std.bytes.Bytes.new()
+        if r.next() % 2 == 0 {
+            out.push_byte(0x30)
+            out.push_byte(0x05)
+            out.push_str("ab")
+        } else {
+            out.push_byte(0xF0)
+            out.push_byte(0x00)
+        }
+        out
+    } else {
+        let pkid = (1 + r.next() % 5).to_u16()
+        publish_q1_pkt(topics[(r.next() % topics.len())], "q${step}", pkid)
+    }
+}
+
+priv fn publish_q1_pkt(topic: str, payload: str, pkid: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x32)
+    push_remaining(mut out, 2 + topic.len() + 2 + payload.len())
+    out.push_u16_be(topic.len().to_u16())
+    out.push_str(topic)
+    out.push_u16_be(pkid)
+    out.push_str(payload)
+    out
+}
+
+test "deterministic replay: same seeds give byte-identical traces" {
+    let total: u64 = 0
+    for seed in 1..=5 {
+        let s: u64 = seed.wrapping_mul(0x9E3779B97F4A7C15)
+        let first = fuzz_run(s)
+        let second = fuzz_run(s)
+        assert first.view_of().eq(second.view_of())
+        assert first.len() > 64
+        total += first.len()
+    }
+    assert total > 1000
+}
+
+/// A valid CONNECT with clean session and client id `c0..`.
+priv fn raw_connect(id: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x10)
+    push_remaining(mut out, 12 + id.len())
+    out.push_u16_be(4)
+    out.push_str("MQTT")
+    out.push_byte(4)
+    out.push_byte(2)
+    out.push_u16_be(60)
+    out.push_u16_be(id.len().to_u16())
+    out.push_str(id)
+    out
+}
+
+/// Every byte handed out by the kernel must be a sequence of valid server frames.
+priv fn server_frames_ok(data: [u8]) -> bool {
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    buf.push_bytes(data)
+    loop {
+        if buf.is_empty() {
+            return true
+        }
+        match peek_frame(buf.view_of(), MAX_PACKET) {
+            .Ready { kind, total, .. } => {
+                if total < 2 || total > buf.len() {
+                    return false
+                }
+                let typ = kind >> 4
+                let flags = kind & 15
+                if typ == 2 || typ == 4 || typ == 9 || typ == 11 || typ == 13 {
+                    if flags != 0 {
+                        return false
+                    }
+                } else if typ == 3 {
+                    if (flags >> 1) & 3 != 0 {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+                buf.consume(total)
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn raw_fuzz_run(seed: u64) -> std.bytes.Bytes {
+    let r = Rng { s: seed }
+    let b = Broker.new(Limits.standard(), test_seed())
+    let trace = std.bytes.Bytes.new()
+    for h in 1..=4 {
+        assert open(mut b, h, 0)
+        let hello = raw_connect("r${h}")
+        receive(mut b, h, hello.view_of(), 0)
+    }
+    for step in 1..=300 {
+        let h = 1 + r.next() % 4
+        if !has(b, h) {
+            if open(mut b, h, step) {
+                let hello = raw_connect("r${h}")
+                receive(mut b, h, hello.view_of(), step)
+            }
+        } else {
+            let mode = r.next() % 8
+            if mode <= 5 {
+                let len = 1 + r.next() % 48
+                let raw = std.bytes.Bytes.with_capacity(len)
+                for _ in 0..len {
+                    raw.push_byte((r.next() & 0xFF).to_u8())
+                }
+                if r.next() % 2 == 0 {
+                    receive(mut b, h, raw.view_of(), step)
+                } else {
+                    let cut = r.next() % (raw.len() + 1)
+                    receive(mut b, h, raw.view_range(0, cut), step)
+                    receive(mut b, h, raw.view_range(cut, raw.len()), step)
+                }
+            } else if mode == 6 {
+                receive(mut b, h, b"\xc0\x00", step)
+            } else {
+                receive(mut b, h, b"\xe0\x00", step)
+            }
+        }
+        for hh in 1..=4 {
+            if has(b, hh) {
+                let out = take_out(mut b, hh)
+                if !out.is_empty() {
+                    assert server_frames_ok(out.view_of())
+                    trace.push_byte(0xFE)
+                    trace.push_byte(hh.to_u8())
+                    trace.push_bytes(out.view_of())
+                    wrote(mut b, hh, out.len(), step)
+                }
+                if is_closing(b, hh) {
+                    trace.push_byte(0xFF)
+                    trace.push_byte(hh.to_u8())
+                    closed(mut b, hh, step)
+                }
+            }
+        }
+        assert b.sessions.len() <= 4
+    }
+    trace
+}
+
+test "random bytes are deterministic, bounded and only emit valid server frames" {
+    let total: u64 = 0
+    for seed in 1..=3 {
+        let s: u64 = seed.wrapping_mul(0xD1B54A32D192ED03)
+        let first = raw_fuzz_run(s)
+        let second = raw_fuzz_run(s)
+        assert first.view_of().eq(second.view_of())
+        assert first.len() > 64
+        total += first.len()
+    }
+    assert total > 192
+}
+
+test "keepalive deadline ignores unconnected and closing sessions" {
+    let b = Broker.new(Limits.standard(), test_seed())
+    assert open(mut b, 1, 500)
+    assert deadline(mut b) == NO_DEADLINE
+    let hello = raw_connect("k1")
+    receive(mut b, 1, hello.view_of(), 500)
+    // keepalive 60 s -> 90000 ms after the CONNECT packet.
+    assert deadline(mut b) == 90500
+    tick(mut b, 90499)
+    assert has(b, 1)
+    tick(mut b, 90500)
+    assert !has(b, 1) && deadline(mut b) == NO_DEADLINE
+}

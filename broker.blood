@@ -1,13 +1,66 @@
-/// Socket-free MQTT 3.1.1 broker state: sessions, subscriptions, retained messages and wills.
+/// Socket-free MQTT 3.1.1 broker core: sessions, subscriptions, retained messages and wills.
+/// Pure data: bytes and time in, bytes and decisions out; no sockets, files, clocks or random.
 namespace tio
 
-/// Pending outbound bytes allowed per client; a client further behind is disconnected.
+/// Default outbox allowance per client; a client further behind is disconnected.
 pub const MAX_OUTBOX: u64 = 1048576
 
-/// A retained message on one topic.
+/// Default planned limits.
+pub const MAX_SESSIONS: u64 = 10000
+pub const MAX_SUBSCRIPTIONS: u64 = 10000
+pub const MAX_RETAINED: u64 = 10000
+pub const MAX_RETAINED_BYTES: u64 = 16777216
+pub const MAX_STORED_BYTES: u64 = 67108864
+
+/// Kernel limits, set by the runtime at construction.
+@derive(Copy)
+pub struct Limits {
+    pub max_packet: u64
+    pub max_outbox: u64
+    pub max_inbox: u64
+    pub max_sessions: u64
+    pub max_subscriptions: u64
+    pub max_retained: u64
+    pub max_retained_bytes: u64
+    pub max_stored_bytes: u64
+}
+
+pub fn Limits.standard() -> Limits {
+    Limits {
+        max_packet: MAX_PACKET,
+        max_outbox: MAX_OUTBOX,
+        max_inbox: MAX_PACKET + 4096 + 8,
+        max_sessions: MAX_SESSIONS,
+        max_subscriptions: MAX_SUBSCRIPTIONS,
+        max_retained: MAX_RETAINED,
+        max_retained_bytes: MAX_RETAINED_BYTES,
+        max_stored_bytes: MAX_STORED_BYTES,
+    }
+}
+
+/// No timer is pending.
+pub const NO_DEADLINE: u64 = 18446744073709551615
+
+/// A retained message slot on one topic.
 pub struct Retained {
-    pub topic: str
-    pub payload: Vec<u8>
+    pub alive: bool,
+    pub seq: u64,
+    pub topic: str,
+    pub payload: Vec<u8>,
+}
+
+/// One queued outbox frame: a rendered control reply or a reference to a shared message.
+pub enum OutItem {
+    Control { bytes: std.bytes.Bytes }
+    Publish { msg: u64, retain: bool }
+}
+
+/// One publish payload/topic shared by all queued copies of a fanout.
+pub struct Message {
+    pub alive: bool,
+    pub refs: u64,
+    pub topic: str,
+    pub payload: Vec<u8>,
 }
 
 /// One client's protocol state plus its byte buffers.
@@ -18,15 +71,75 @@ pub struct Session {
     pub will: Option<Will>,
     pub filters: Vec<str>,
     pub inbox: std.bytes.Bytes,
-    pub outbox: std.bytes.Bytes,
-    pub dead: bool,
+    pub outbox: Vec<OutItem>,
+    /// Logical encoded bytes currently in `outbox`.
+    pub outbox_len: u64,
+    /// Bytes handed to the runtime by `take_out` and not yet reported through `wrote`.
+    pub inflight_out: u64,
+    pub keepalive: u16,
+    pub last_packet_at: u64,
+    /// Kernel asks the runtime to close after flushing what is queued.
+    pub closing: bool,
+    pub alive: bool,
+    priv timer_token: u64,
+}
+
+/// Subscription trie node; children are keyed by topic level in a SecureMap.
+pub struct SubNode {
+    pub alive: bool,
+    pub children: std.SecureMap<str, u64>,
+    pub subs: Vec<u64>,
+    pub parent: u64,
+    pub edge: str,
+}
+
+/// Retained topic trie node.
+pub struct RetNode {
+    pub alive: bool,
+    pub children: std.SecureMap<str, u64>,
+    pub entry: Option<u64>,
+    pub parent: u64,
+    pub edge: str,
+}
+
+@derive(Copy)
+struct TimerItem {
+    due: u64,
+    handle: u64,
+    token: u64,
+}
+
+@derive(Copy)
+struct MatchCount {
+    slot: u64,
+    count: u64,
 }
 
 /// All broker state; `handle` is any caller-chosen connection id (the server uses fd + 1).
 pub struct Broker {
     pub sessions: Vec<Session>,
     pub retained: Vec<Retained>,
+    pub limits: Limits,
+    priv key: std.crypto.SipKey,
+    priv by_handle: std.Map<u64, u64>,
+    priv by_client: std.SecureMap<str, u64>,
+    priv free_slots: Vec<u64>,
+    priv live_sessions: u64,
     priv next_id: u64,
+    priv stored: u64,
+    priv sub_nodes: Vec<SubNode>,
+    priv sub_free: Vec<u64>,
+    priv sub_count: u64,
+    priv ret_nodes: Vec<RetNode>,
+    priv ret_free: Vec<u64>,
+    priv ret_slot_free: Vec<u64>,
+    priv ret_count: u64,
+    priv ret_bytes: u64,
+    priv ret_next_seq: u64,
+    priv messages: Vec<Message>,
+    priv msg_free: Vec<u64>,
+    priv timers: Vec<TimerItem>,
+    priv next_timer_token: u64,
 }
 
 priv enum Parsed {
@@ -35,143 +148,1057 @@ priv enum Parsed {
     Unsupported
 }
 
-pub fn Broker.new() -> Broker {
-    Broker { sessions: Vec.new(), retained: Vec.new(), next_id: 0 }
+priv fn new_children(key: std.crypto.SipKey) -> std.SecureMap<str, u64> {
+    std.SecureMap.with_key<str, u64>(key)
 }
 
-/// Registers a freshly accepted connection before it has sent anything.
-pub fn add(mut b: Broker, handle: u64) {
-    b.sessions.push(Session {
+pub fn Broker.new(limits: Limits, seed: [u8; 16]) -> Broker {
+    let key = std.crypto.SipKey.from_bytes(seed)
+    let sub_nodes: Vec<SubNode> = []
+    sub_nodes.push(SubNode {
+        alive: true,
+        children: new_children(key),
+        subs: Vec.new(),
+        parent: 0,
+        edge: "",
+    })
+    let ret_nodes: Vec<RetNode> = []
+    ret_nodes.push(RetNode {
+        alive: true,
+        children: new_children(key),
+        entry: .None,
+        parent: 0,
+        edge: "",
+    })
+    Broker {
+        sessions: Vec.new(),
+        retained: Vec.new(),
+        limits: limits,
+        key: key,
+        by_handle: std.Map.new<u64, u64>(),
+        by_client: std.SecureMap.with_key<str, u64>(key),
+        free_slots: Vec.new(),
+        live_sessions: 0,
+        next_id: 0,
+        stored: 0,
+        sub_nodes: sub_nodes,
+        sub_free: Vec.new(),
+        sub_count: 0,
+        ret_nodes: ret_nodes,
+        ret_free: Vec.new(),
+        ret_slot_free: Vec.new(),
+        ret_count: 0,
+        ret_bytes: 0,
+        ret_next_seq: 0,
+        messages: Vec.new(),
+        msg_free: Vec.new(),
+        timers: Vec.new(),
+        next_timer_token: 0,
+    }
+}
+
+/// Total logical bytes accounted to clients, subscriptions, retained state and queued output.
+pub fn stored_bytes(b: Broker) -> u64 {
+    b.stored
+}
+
+priv fn empty_session() -> Session {
+    Session {
+        handle: 0,
+        client_id: "",
+        connected: false,
+        will: .None,
+        filters: Vec.new(),
+        inbox: std.bytes.Bytes.new(),
+        outbox: Vec.new(),
+        outbox_len: 0,
+        inflight_out: 0,
+        keepalive: 0,
+        last_packet_at: 0,
+        closing: false,
+        alive: false,
+        timer_token: 0,
+    }
+}
+
+priv fn find_slot(b: Broker, handle: u64) -> Option<u64> {
+    b.by_handle.get_cloned(handle)
+}
+
+priv fn take_slot(mut b: Broker, slot: u64) -> Session {
+    std.mem.replace(mut b.sessions[slot], empty_session())
+}
+
+priv fn put_slot(mut b: Broker, slot: u64, move s: Session) {
+    let _old = std.mem.replace(mut b.sessions[slot], move s)
+}
+
+/// Registers a freshly accepted connection before it has sent anything. False if `handle` is in
+/// use or the live-session cap is full.
+pub fn open(mut b: Broker, handle: u64, now: u64) -> bool {
+    if find_slot(b, handle).is_some() {
+        return false
+    }
+    if b.live_sessions >= b.limits.max_sessions {
+        return false
+    }
+    let session = Session {
         handle: handle,
         client_id: "",
         connected: false,
         will: .None,
         filters: Vec.new(),
         inbox: std.bytes.Bytes.with_capacity(4096),
-        outbox: std.bytes.Bytes.with_capacity(256),
-        dead: false,
-    })
+        outbox: Vec.new(),
+        outbox_len: 0,
+        inflight_out: 0,
+        keepalive: 0,
+        last_packet_at: now,
+        closing: false,
+        alive: true,
+        timer_token: 0,
+    }
+    let slot: u64 = 0
+    let reused = b.free_slots.try_pop()
+    if reused is .Some(id) {
+        slot = id
+        put_slot(mut b, slot, move session)
+        b.sessions[slot].alive = true
+    } else {
+        slot = b.sessions.len()
+        b.sessions.push(move session)
+    }
+    b.by_handle.insert(handle, slot)
+    b.live_sessions += 1
+    true
 }
 
 pub fn has(b: Broker, handle: u64) -> bool {
-    find_session(b.sessions, handle).is_some()
+    let .Some(slot) = find_slot(b, handle) else { return false }
+    slot < b.sessions.len() && b.sessions[slot].alive
 }
 
-pub fn is_dead(b: Broker, handle: u64) -> bool {
-    let .Some(idx) = find_session(b.sessions, handle) else { return true }
-    b.sessions[idx].dead
+/// True when the session is gone or the kernel wants the connection closed.
+pub fn is_closing(b: Broker, handle: u64) -> bool {
+    let .Some(slot) = find_slot(b, handle) else { return true }
+    b.sessions[slot].closing
 }
 
 /// Feeds received bytes for `handle`; processes every complete packet in order.
-pub fn feed(mut b: Broker, handle: u64, data: [u8]) {
-    let .Some(s) = take_session(mut b, handle) else { return }
+pub fn receive(mut b: Broker, handle: u64, data: [u8], now: u64) {
+    let .Some(slot) = find_slot(b, handle) else { return }
+    let s = take_slot(mut b, slot)
+    if s.closing {
+        put_slot(mut b, slot, move s)
+        return
+    }
     s.inbox.push_bytes(data)
-    process_inbox(mut b, mut s)
-    b.sessions.push(move s)
+    if s.inbox.len() > b.limits.max_inbox {
+        s.closing = true
+    } else {
+        process_inbox(mut b, mut s, slot, now)
+    }
+    schedule_keepalive(mut b, mut s)
+    put_slot(mut b, slot, move s)
+    clean_timers(mut b)
 }
 
-/// Removes `handle`; publishes its will if it never sent DISCONNECT.
-pub fn remove(mut b: Broker, handle: u64) {
-    let .Some(s) = take_session(mut b, handle) else { return }
-    drop_with_will(mut b, move s)
+/// The network connection is gone: publishes the will (unless DISCONNECT cleared it) and drops the session.
+pub fn closed(mut b: Broker, handle: u64, now: u64) {
+    let _ = now
+    let .Some(s) = remove_session(mut b, handle) else { return }
+    fire_will(mut b, move s)
 }
 
-/// Moves the pending outbound bytes out so the server can flush them.
-pub fn take_outbox(mut b: Broker, handle: u64) -> std.bytes.Bytes {
-    let .Some(s) = take_session(mut b, handle) else { return std.bytes.Bytes.new() }
-    let out = std.mem.replace(mut s.outbox, std.bytes.Bytes.new())
-    b.sessions.push(move s)
+/// Removes a session from all indexes and accounting; returns it with its will intact.
+priv fn remove_session(mut b: Broker, handle: u64) -> Option<Session> {
+    let .Some(slot) = find_slot(b, handle) else { return .None }
+    remove_session_at(mut b, slot)
+}
+
+priv fn remove_session_at(mut b: Broker, slot: u64) -> Option<Session> {
+    if slot >= b.sessions.len() || !b.sessions[slot].alive {
+        return .None
+    }
+    let s = take_slot(mut b, slot)
+    let _ = b.by_handle.remove(s.handle)
+    if !s.client_id.is_empty() {
+        let mapped = b.by_client.get_cloned_str(s.client_id)
+        if mapped == .Some(slot) {
+            let _ = b.by_client.remove(s.client_id)
+        }
+    }
+    let filts = s.filters.len()
+    let fi = 0
+    while fi < s.filters.len() {
+        let f = s.filters[fi].clone()
+        sub_remove(mut b, slot, f)
+        fi += 1
+    }
+    if b.sub_count >= filts {
+        b.sub_count -= filts
+    } else {
+        b.sub_count = 0
+    }
+    let bytes = s.client_id.len() + s.outbox_len + s.inflight_out
+    for i in 0..s.filters.len() {
+        bytes += s.filters[i].len()
+    }
+    if b.stored >= bytes {
+        b.stored -= bytes
+    } else {
+        b.stored = 0
+    }
+    let frames = std.mem.replace(mut s.outbox, Vec.new())
+    for item in move frames {
+        release_frame(mut b, move item)
+    }
+    s.outbox_len = 0
+    s.inflight_out = 0
+    s.alive = false
+    b.free_slots.push(slot)
+    if b.live_sessions > 0 {
+        b.live_sessions -= 1
+    }
+    .Some(s)
+}
+
+priv fn release_frame(mut b: Broker, move item: OutItem) {
+    match move item {
+        .Control { bytes: _ } => (),
+        .Publish { msg, retain: _ } => release_message(mut b, msg),
+    }
+}
+
+/// Drops a session; if it had a will (no DISCONNECT cleared it), stores and publishes it.
+priv fn fire_will(mut b: Broker, move s: Session) {
+    if !s.connected {
+        return
+    }
+    let Session { will, .. } = move s
+    match move will {
+        .Some(w) => {
+            if w.retain {
+                set_retained(mut b, w.topic, w.payload.view_of())
+            }
+            let msg = alloc_message(mut b, move w.topic, move w.payload)
+            let _ = route_message(mut b, msg, NO_DEADLINE)
+            release_message(mut b, msg)
+        },
+        .None => (),
+    }
+}
+
+/// Moves the pending outbound bytes out so the runtime can write them; reports them as inflight.
+pub fn take_out(mut b: Broker, handle: u64) -> std.bytes.Bytes {
+    let .Some(slot) = find_slot(b, handle) else { return std.bytes.Bytes.new() }
+    let s = take_slot(mut b, slot)
+    let out = std.bytes.Bytes.new()
+    let frames = std.mem.replace(mut s.outbox, Vec.new())
+    for item in move frames {
+        match move item {
+            .Control { bytes } => out.push_bytes(bytes.view_of()),
+            .Publish { msg, retain } => {
+                push_publish(mut out, b.messages[msg].topic, b.messages[msg].payload.view_of(), retain)
+                release_message(mut b, msg)
+            },
+        }
+    }
+    let moved = s.outbox_len
+    s.outbox_len = 0
+    s.inflight_out += moved
+    put_slot(mut b, slot, move s)
     out
 }
 
-/// Appends bytes the socket could not take yet (call right after `take_outbox`, before any feed).
-pub fn put_back(mut b: Broker, handle: u64, unsent: std.bytes.Bytes) {
-    if unsent.is_empty() {
+/// The runtime wrote `n` of the bytes handed out by `take_out`.
+pub fn wrote(mut b: Broker, handle: u64, n: u64, now: u64) {
+    let _ = now
+    let .Some(slot) = find_slot(b, handle) else { return }
+    let cur = b.sessions[slot].inflight_out
+    let paid = if n >= cur { cur } else { n }
+    b.sessions[slot].inflight_out = cur - paid
+    if b.stored >= paid {
+        b.stored -= paid
+    } else {
+        b.stored = 0
+    }
+}
+
+// ---- outbox frames and message slab ----
+
+priv fn varint_len(n: u64) -> u64 {
+    let x = n
+    let len: u64 = 1
+    while x >= 128 {
+        x /= 128
+        len += 1
+    }
+    len
+}
+
+priv fn publish_frame_len(topic_len: u64, payload_len: u64) -> u64 {
+    let rem = 2 + topic_len + payload_len
+    1 + varint_len(rem) + rem
+}
+
+priv fn cap(mut s: Session, max_outbox: u64) {
+    if s.outbox_len + s.inflight_out > max_outbox {
+        s.closing = true
+    }
+}
+
+priv fn queue_control(mut b: Broker, mut s: Session, move frame: std.bytes.Bytes) {
+    let n = frame.len()
+    s.outbox.push(OutItem.Control { bytes: move frame })
+    s.outbox_len += n
+    b.stored += n
+    cap(mut s, b.limits.max_outbox)
+}
+
+priv fn queue_connack(mut b: Broker, mut s: Session, present: bool, code: u8) {
+    let frame = std.bytes.Bytes.new()
+    push_connack(mut frame, present, code)
+    queue_control(mut b, mut s, move frame)
+}
+
+priv fn queue_puback(mut b: Broker, mut s: Session, pkid: u16) {
+    let frame = std.bytes.Bytes.new()
+    push_puback(mut frame, pkid)
+    queue_control(mut b, mut s, move frame)
+}
+
+priv fn queue_suback(mut b: Broker, mut s: Session, pkid: u16, codes: [u8]) {
+    let frame = std.bytes.Bytes.new()
+    push_suback(mut frame, pkid, codes)
+    queue_control(mut b, mut s, move frame)
+}
+
+priv fn queue_unsuback(mut b: Broker, mut s: Session, pkid: u16) {
+    let frame = std.bytes.Bytes.new()
+    push_unsuback(mut frame, pkid)
+    queue_control(mut b, mut s, move frame)
+}
+
+priv fn queue_pingresp(mut b: Broker, mut s: Session) {
+    let frame = std.bytes.Bytes.new()
+    push_pingresp(mut frame)
+    queue_control(mut b, mut s, move frame)
+}
+
+/// Appends one QoS 0 PUBLISH frame referencing a message slab slot; enforces stored/outbox caps.
+priv fn emit_msg(mut b: Broker, mut s: Session, msg_id: u64, retain: bool) {
+    emit_msg_checked(mut b, mut s, msg_id, retain, true)
+}
+
+priv fn emit_msg_checked(mut b: Broker, mut s: Session, msg_id: u64, retain: bool, check_stored: bool) {
+    if s.closing {
         return
     }
-    let .Some(s) = take_session(mut b, handle) else { return }
-    s.outbox.push_bytes(unsent.view_of())
-    cap(mut s)
-    b.sessions.push(move s)
+    let topic_len = b.messages[msg_id].topic.len()
+    let payload_len = b.messages[msg_id].payload.len()
+    let flen = publish_frame_len(topic_len, payload_len)
+    let max_stored = b.limits.max_stored_bytes
+    let used = stored_bytes(b)
+    if check_stored && (flen > max_stored || used > max_stored - flen) {
+        s.closing = true
+        return
+    }
+    s.outbox.push(OutItem.Publish { msg: msg_id, retain: retain })
+    s.outbox_len += flen
+    b.stored += flen
+    let refs = b.messages[msg_id].refs
+    b.messages[msg_id].refs = refs + 1
+    cap(mut s, b.limits.max_outbox)
 }
 
-priv fn find_session(sessions: Vec<Session>, handle: u64) -> Option<u64> {
-    let items = sessions.view_of()
-    for i in 0..items.len() {
-        if items[i].handle == handle {
-            return .Some(i)
+priv fn alloc_message(mut b: Broker, move topic: str, move payload: Vec<u8>) -> u64 {
+    let reused = b.msg_free.try_pop()
+    if reused is .Some(id) {
+        let old_t = std.mem.replace(mut b.messages[id].topic, move topic)
+        let old_p = std.mem.replace(mut b.messages[id].payload, move payload)
+        let _ = old_t
+        let _ = old_p
+        b.messages[id].alive = true
+        b.messages[id].refs = 1
+        return id
+    }
+    let id = b.messages.len()
+    b.messages.push(Message { alive: true, refs: 1, topic: move topic, payload: move payload })
+    id
+}
+
+priv fn release_message(mut b: Broker, id: u64) {
+    if id >= b.messages.len() || !b.messages[id].alive {
+        return
+    }
+    let refs = b.messages[id].refs
+    if refs > 1 {
+        b.messages[id].refs = refs - 1
+        return
+    }
+    let old_t = std.mem.replace(mut b.messages[id].topic, "")
+    let old_p = std.mem.replace(mut b.messages[id].payload, Vec.new())
+    let _ = old_t
+    let _ = old_p
+    b.messages[id].alive = false
+    b.messages[id].refs = 0
+    b.msg_free.push(id)
+}
+
+// ---- subscription trie ----
+
+priv fn alloc_sub_node(mut b: Broker, parent: u64, edge: str) -> u64 {
+    let reused = b.sub_free.try_pop()
+    if reused is .Some(id) {
+        b.sub_nodes[id].alive = true
+        b.sub_nodes[id].parent = parent
+        b.sub_nodes[id].edge = edge.clone()
+        b.sub_nodes[id].subs.clear()
+        b.sub_nodes[id].children.clear()
+        return id
+    }
+    let children = new_children(b.key)
+    let id = b.sub_nodes.len()
+    b.sub_nodes.push(SubNode {
+        alive: true,
+        children: children,
+        subs: Vec.new(),
+        parent: parent,
+        edge: edge.clone(),
+    })
+    id
+}
+
+priv fn free_sub_node(mut b: Broker, id: u64) {
+    b.sub_nodes[id].alive = false
+    b.sub_nodes[id].parent = 0
+    b.sub_nodes[id].edge = ""
+    b.sub_nodes[id].subs.clear()
+    b.sub_nodes[id].children.clear()
+    b.sub_free.push(id)
+}
+
+priv fn sub_insert(mut b: Broker, slot: u64, filter: str) {
+    let levels = filter.split("/")
+    let node = 0
+    let i = 0
+    while i < levels.len() {
+        let lv = levels[i]
+        match b.sub_nodes[node].children.get_cloned_str(lv) {
+            .Some(child) => node = child,
+            .None => {
+                let child = alloc_sub_node(mut b, node, lv)
+                let key = lv.clone()
+                b.sub_nodes[node].children.insert(key, child)
+                node = child
+            },
         }
+        i += 1
     }
-    .None
+    b.sub_nodes[node].subs.push(slot)
 }
 
-priv fn take_session(mut b: Broker, handle: u64) -> Option<Session> {
-    let .Some(idx) = find_session(b.sessions, handle) else { return .None }
-    try { .Some(b.sessions.swap_remove(idx)?) } catch { std.NotFound {} => .None }
-}
-
-/// Removes the session at index 0 (swap-remove), so `route` visits each session once.
-priv fn take_first(mut b: Broker) -> Option<Session> {
-    try { .Some(b.sessions.swap_remove(0)?) } catch { std.NotFound {} => .None }
-}
-
-/// Another connected session already using `client_id`, if any.
-priv fn find_client(b: Broker, client_id: str, except: u64) -> Option<u64> {
-    let items = b.sessions.view_of()
-    for i in 0..items.len() {
-        if items[i].connected && items[i].handle != except && items[i].client_id == client_id {
-            return .Some(items[i].handle)
-        }
-    }
-    .None
-}
-
-priv fn cap(mut s: Session) {
-    if s.outbox.len() > MAX_OUTBOX {
-        s.dead = true
-    }
-}
-
-/// How many of `s`'s subscriptions match `topic`. Like Mosquitto, each matching
-/// subscription gets its own copy (MQTT 3.1.1 allows either this or one copy per client).
-priv fn match_count(s: Session, topic: str) -> u64 {
-    if !s.connected || s.dead {
-        return 0
-    }
-    let n: u64 = 0
-    for i in 0..s.filters.len() {
-        if matches(s.filters[i], topic) {
-            n += 1
-        }
-    }
-    n
-}
-
-/// Sends one QoS 0 PUBLISH to every other live session with a matching subscription.
-priv fn route(mut b: Broker, topic: str, payload: [u8]) {
-    let total = b.sessions.len()
-    for _ in 0..total {
-        let .Some(cl) = take_first(mut b) else { break }
-        let n = match_count(cl, topic)
-        for _ in 0..n {
-            push_publish(mut cl.outbox, topic, payload, false)
-        }
-        if n > 0 {
-            cap(mut cl)
-        }
-        b.sessions.push(move cl)
-    }
-}
-
-priv fn process_inbox(mut b: Broker, mut s: Session) {
-    loop {
-        if s.dead {
+priv fn sub_remove(mut b: Broker, slot: u64, filter: str) {
+    let levels = filter.split("/")
+    let node = 0
+    let found = true
+    let i = 0
+    while i < levels.len() {
+        let lv = levels[i]
+        let next = b.sub_nodes[node].children.get_cloned_str(lv)
+        if next is .Some(child) {
+            node = child
+            i += 1
+        } else {
+            found = false
             break
         }
-        match peek_frame(s.inbox.view_of()) {
+    }
+    if !found {
+        return
+    }
+    // Remove this session's subscription(s) at the terminal node.
+    let j = 0
+    while j < b.sub_nodes[node].subs.len() {
+        if b.sub_nodes[node].subs[j] == slot {
+            let _gone = b.sub_nodes[node].subs.try_remove(j)
+        } else {
+            j += 1
+        }
+    }
+    // Prune empty nodes up to the root.
+    let cur = node
+    loop {
+        if cur == 0 {
+            break
+        }
+        let has_subs = b.sub_nodes[cur].subs.len() > 0
+        let has_kids = b.sub_nodes[cur].children.len() > 0
+        if has_subs || has_kids {
+            break
+        }
+        let parent = b.sub_nodes[cur].parent
+        let edge = b.sub_nodes[cur].edge.clone()
+        let _removed = b.sub_nodes[parent].children.remove(edge)
+        free_sub_node(mut b, cur)
+        cur = parent
+    }
+}
+
+priv fn add_match(mut counts: Vec<MatchCount>, slot: u64) {
+    let i = 0
+    while i < counts.len() {
+        if counts[i].slot == slot {
+            counts[i].count += 1
+            return
+        }
+        i += 1
+    }
+    counts.push(MatchCount { slot: slot, count: 1 })
+}
+
+priv fn add_node_subs(mut counts: Vec<MatchCount>, b: Broker, node: u64) {
+    let subs = b.sub_nodes[node].subs
+    for i in 0..subs.len() {
+        add_match(mut counts, subs[i])
+    }
+}
+
+/// Collects (session slot, matching subscription count) pairs for a publish topic.
+priv fn sub_match_counts(b: Broker, topic: str) -> Vec<MatchCount> {
+    let counts: Vec<MatchCount> = []
+    let ts = topic.split("/")
+    let dollar = !matches("#", topic)
+    let stack: Vec<(u64, u64)> = []
+    stack.push((0, 0))
+    loop {
+        let next = stack.try_pop()
+        if next is .None {
+            break
+        }
+        let .Some(task) = next else { break }
+        let node = task.0
+        let depth = task.1
+        // '#' matches the rest, including zero levels, unless blocked at the root for $ topics.
+        match b.sub_nodes[node].children.get_cloned_str("#") {
+            .Some(hash_node) => {
+                if !(depth == 0 && dollar) {
+                    add_node_subs(mut counts, b, hash_node)
+                }
+            },
+            .None => (),
+        }
+        if depth >= ts.len() {
+            add_node_subs(mut counts, b, node)
+            continue
+        }
+        let lv = ts[depth]
+        match b.sub_nodes[node].children.get_cloned_str(lv) {
+            .Some(child) => stack.push((child, depth + 1)),
+            .None => (),
+        }
+        if !(depth == 0 && dollar) {
+            match b.sub_nodes[node].children.get_cloned_str("+") {
+                .Some(plus_node) => stack.push((plus_node, depth + 1)),
+                .None => (),
+            }
+        }
+    }
+    counts
+}
+
+// ---- retained slab and trie ----
+
+priv fn alloc_ret_node(mut b: Broker, parent: u64, edge: str) -> u64 {
+    let reused = b.ret_free.try_pop()
+    if reused is .Some(id) {
+        b.ret_nodes[id].alive = true
+        b.ret_nodes[id].parent = parent
+        b.ret_nodes[id].edge = edge.clone()
+        b.ret_nodes[id].entry = .None
+        b.ret_nodes[id].children.clear()
+        return id
+    }
+    let children = new_children(b.key)
+    let id = b.ret_nodes.len()
+    b.ret_nodes.push(RetNode {
+        alive: true,
+        children: children,
+        entry: .None,
+        parent: parent,
+        edge: edge.clone(),
+    })
+    id
+}
+
+priv fn free_ret_node(mut b: Broker, id: u64) {
+    b.ret_nodes[id].alive = false
+    b.ret_nodes[id].parent = 0
+    b.ret_nodes[id].edge = ""
+    b.ret_nodes[id].entry = .None
+    b.ret_nodes[id].children.clear()
+    b.ret_free.push(id)
+}
+
+priv fn ret_find(b: Broker, topic: str) -> Option<(u64, u64)> {
+    let levels = topic.split("/")
+    let node = 0
+    let i = 0
+    while i < levels.len() {
+        let lv = levels[i]
+        match b.ret_nodes[node].children.get_cloned_str(lv) {
+            .Some(child) => node = child,
+            .None => return .None,
+        }
+        i += 1
+    }
+    let entry = b.ret_nodes[node].entry
+    if entry is .Some(_) {
+        let .Some(id) = entry else { return .None }
+        return .Some((node, id))
+    }
+    .None
+}
+
+priv fn ret_path_for_store(mut b: Broker, topic: str) -> u64 {
+    let levels = topic.split("/")
+    let node = 0
+    let i = 0
+    while i < levels.len() {
+        let lv = levels[i]
+        match b.ret_nodes[node].children.get_cloned_str(lv) {
+            .Some(child) => node = child,
+            .None => {
+                let child = alloc_ret_node(mut b, node, lv)
+                let key = lv.clone()
+                b.ret_nodes[node].children.insert(key, child)
+                node = child
+            },
+        }
+        i += 1
+    }
+    node
+}
+
+priv fn cleanup_ret_nodes(mut b: Broker, node: u64) {
+    let cur = node
+    loop {
+        if cur == 0 {
+            break
+        }
+        let has_entry = b.ret_nodes[cur].entry.is_some()
+        let has_kids = b.ret_nodes[cur].children.len() > 0
+        if has_entry || has_kids {
+            break
+        }
+        let parent = b.ret_nodes[cur].parent
+        let edge = b.ret_nodes[cur].edge.clone()
+        let _removed = b.ret_nodes[parent].children.remove(edge)
+        free_ret_node(mut b, cur)
+        cur = parent
+    }
+}
+
+/// Empty payload clears the retained message for `topic`; anything else replaces it if limits allow.
+priv fn set_retained(mut b: Broker, topic: str, payload: [u8]) {
+    if payload.is_empty() {
+        let found = ret_find(b, topic)
+        if found is .Some(pair) {
+            let .Some(p) = found else { return }
+            let node = p.0
+            let entry = p.1
+            let old_bytes = b.retained[entry].topic.len() + b.retained[entry].payload.len()
+            b.ret_nodes[node].entry = .None
+            let old_t = std.mem.replace(mut b.retained[entry].topic, "")
+            let old_p = std.mem.replace(mut b.retained[entry].payload, Vec.new())
+            let _ = old_t
+            let _ = old_p
+            b.retained[entry].alive = false
+            b.retained[entry].seq = 0
+            b.ret_slot_free.push(entry)
+            if b.ret_count > 0 {
+                b.ret_count -= 1
+            }
+            if b.ret_bytes >= old_bytes {
+                b.ret_bytes -= old_bytes
+            } else {
+                b.ret_bytes = 0
+            }
+            if b.stored >= old_bytes {
+                b.stored -= old_bytes
+            } else {
+                b.stored = 0
+            }
+            cleanup_ret_nodes(mut b, node)
+        }
+        return
+    }
+    let new_bytes = topic.len() + payload.len()
+    let found = ret_find(b, topic)
+    if found is .Some(pair) {
+        let .Some(p) = found else { return }
+        let entry = p.1
+        let old_bytes = b.retained[entry].topic.len() + b.retained[entry].payload.len()
+        // Replacement: new byte size within retained cap, and stored delta within stored cap.
+        let base_ret = if b.ret_bytes >= old_bytes { b.ret_bytes - old_bytes } else { 0 }
+        if base_ret > b.limits.max_retained_bytes || new_bytes > b.limits.max_retained_bytes - base_ret {
+            return
+        }
+        let used = stored_bytes(b)
+        if used < old_bytes {
+            return
+        }
+        let base = used - old_bytes
+        let max_stored = b.limits.max_stored_bytes
+        if new_bytes > max_stored || base > max_stored - new_bytes {
+            return
+        }
+        let old_p = std.mem.replace(mut b.retained[entry].payload, payload.to_vec())
+        let _ = old_p
+        b.ret_next_seq += 1
+        b.retained[entry].seq = b.ret_next_seq
+        b.retained[entry].alive = true
+        if b.ret_bytes >= old_bytes {
+            b.ret_bytes -= old_bytes
+        } else {
+            b.ret_bytes = 0
+        }
+        b.ret_bytes += new_bytes
+        b.stored = base + new_bytes
+        return
+    }
+    // New retained topic.
+    if b.ret_count >= b.limits.max_retained {
+        return
+    }
+    let max_ret_bytes = b.limits.max_retained_bytes
+    if b.ret_bytes > max_ret_bytes || new_bytes > max_ret_bytes - b.ret_bytes {
+        return
+    }
+    let max_stored = b.limits.max_stored_bytes
+    let used = stored_bytes(b)
+    if new_bytes > max_stored || used > max_stored - new_bytes {
+        return
+    }
+    let node = ret_path_for_store(mut b, topic)
+    // Allocate or reuse a retained slab slot.
+    let entry = 0
+    let reused = b.ret_slot_free.try_pop()
+    if reused is .Some(id) {
+        entry = id
+        let old_t = std.mem.replace(mut b.retained[id].topic, topic.clone())
+        let old_p = std.mem.replace(mut b.retained[id].payload, payload.to_vec())
+        let _ = old_t
+        let _ = old_p
+    } else {
+        entry = b.retained.len()
+        b.retained.push(Retained {
+            alive: true,
+            seq: 0,
+            topic: topic.clone(),
+            payload: payload.to_vec(),
+        })
+    }
+    b.ret_next_seq += 1
+    b.retained[entry].alive = true
+    b.retained[entry].seq = b.ret_next_seq
+    b.ret_nodes[node].entry = .Some(entry)
+    b.ret_count += 1
+    b.ret_bytes += new_bytes
+    b.stored += new_bytes
+}
+
+priv fn ret_child_ids(b: Broker, node: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let vals = b.ret_nodes[node].children.values_view()
+    for i in 0..vals.len() {
+        out.push(vals[i])
+    }
+    out
+}
+
+priv fn ret_collect_subtree(b: Broker, node: u64, skip_dollar: bool, mut out: Vec<u64>) {
+    let stack: Vec<u64> = []
+    stack.push(node)
+    loop {
+        let next = stack.try_pop()
+        if next is .None {
+            break
+        }
+        let .Some(cur) = next else { break }
+        let ent = b.ret_nodes[cur].entry
+        if ent is .Some(id) {
+            let .Some(entry_id) = ent else { continue }
+            out.push(entry_id)
+        }
+        let kids = ret_child_ids(b, cur)
+        for i in 0..kids.len() {
+            let kid = kids[i]
+            if cur == 0 && skip_dollar && b.ret_nodes[kid].edge.starts_with("$$") {
+                continue
+            }
+            stack.push(kid)
+        }
+    }
+}
+
+priv fn ret_match_entries(b: Broker, filter: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let fs = filter.split("/")
+    let stack: Vec<(u64, u64)> = []
+    stack.push((0, 0))
+    loop {
+        let next = stack.try_pop()
+        if next is .None {
+            break
+        }
+        let .Some(task) = next else { break }
+        let node = task.0
+        let fi = task.1
+        if fi >= fs.len() {
+            let ent = b.ret_nodes[node].entry
+            if ent is .Some(id) {
+                let .Some(entry_id) = ent else { continue }
+                out.push(entry_id)
+            }
+            continue
+        }
+        let lv = fs[fi]
+        if lv == "#" {
+            ret_collect_subtree(b, node, fi == 0, mut out)
+        } else if lv == "+" {
+            let kids = ret_child_ids(b, node)
+            let skip_dollar = fi == 0
+            for i in 0..kids.len() {
+                let kid = kids[i]
+                if skip_dollar && b.ret_nodes[kid].edge.starts_with("$$") {
+                    continue
+                }
+                stack.push((kid, fi + 1))
+            }
+        } else {
+            match b.ret_nodes[node].children.get_cloned_str(lv) {
+                .Some(child) => stack.push((child, fi + 1)),
+                .None => (),
+            }
+        }
+    }
+    // Deterministic replay order: storage/update sequence order, sorted in O(k log k).
+    let pairs = Vec.with_capacity(out.len())
+    for i in 0..out.len() {
+        let id = out[i]
+        pairs.push((b.retained[id].seq, id))
+    }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    let sorted = Vec.with_capacity(pairs.len())
+    for i in 0..pairs.len() {
+        sorted.push(pairs[i].1)
+    }
+    sorted
+}
+
+priv fn replay_retained(mut b: Broker, mut s: Session, filter: str) {
+    if s.closing {
+        return
+    }
+    let ids = ret_match_entries(b, filter)
+    for i in 0..ids.len() {
+        if s.closing {
+            break
+        }
+        let id = ids[i]
+        let topic = b.retained[id].topic.clone()
+        let payload = b.retained[id].payload.clone()
+        let msg = alloc_message(mut b, move topic, move payload)
+        emit_msg_checked(mut b, mut s, msg, true, false)
+        release_message(mut b, msg)
+    }
+}
+
+// ---- routing and timers ----
+
+/// Routes a queued message to matching live sessions; returns the match count for `self_slot`.
+priv fn route_message(mut b: Broker, msg_id: u64, self_slot: u64) -> u64 {
+    let counts = sub_match_counts(b, b.messages[msg_id].topic)
+    let self_count: u64 = 0
+    for i in 0..counts.len() {
+        let slot = counts[i].slot
+        let n = counts[i].count
+        if slot == self_slot {
+            self_count += n
+            continue
+        }
+        if slot >= b.sessions.len() || !b.sessions[slot].alive {
+            continue
+        }
+        if !b.sessions[slot].connected || b.sessions[slot].closing {
+            continue
+        }
+        let cl = take_slot(mut b, slot)
+        let k = 0
+        while k < n && !cl.closing {
+            emit_msg(mut b, mut cl, msg_id, false)
+            k += 1
+        }
+        put_slot(mut b, slot, move cl)
+    }
+    self_count
+}
+
+priv fn keepalive_due(s: Session) -> u64 {
+    if !s.connected || s.closing || s.keepalive == 0 {
+        return NO_DEADLINE
+    }
+    s.last_packet_at + s.keepalive.to_u64() * 1500
+}
+
+priv fn timer_less(a: TimerItem, b: TimerItem) -> bool {
+    if a.due == b.due {
+        if a.handle == b.handle {
+            a.token < b.token
+        } else {
+            a.handle < b.handle
+        }
+    } else {
+        a.due < b.due
+    }
+}
+
+priv fn heap_push(mut h: Vec<TimerItem>, item: TimerItem) {
+    h.push(item)
+    let idx = h.len() - 1
+    while idx > 0 {
+        let parent = (idx - 1) / 2
+        if !timer_less(h[idx], h[parent]) {
+            break
+        }
+        std.Vec.swap(mut h, idx, parent)
+        idx = parent
+    }
+}
+
+priv fn heap_pop(mut h: Vec<TimerItem>) -> Option<TimerItem> {
+    let n = h.len()
+    if n == 0 {
+        return .None
+    }
+    let top = h[0]
+    let tail_opt = h.try_pop()
+    let .Some(tail) = tail_opt else { return .None }
+    if n == 1 {
+        return .Some(top)
+    }
+    let _old = std.mem.replace(mut h[0], move tail)
+    let len = h.len()
+    let idx = 0
+    while idx < len {
+        let left = idx * 2 + 1
+        if left >= len {
+            break
+        }
+        let right = left + 1
+        let smallest = if right < len && timer_less(h[right], h[left]) { right } else { left }
+        if !timer_less(h[smallest], h[idx]) {
+            break
+        }
+        std.Vec.swap(mut h, idx, smallest)
+        idx = smallest
+    }
+    .Some(top)
+}
+
+priv fn schedule_keepalive(mut b: Broker, mut s: Session) {
+    b.next_timer_token += 1
+    s.timer_token = b.next_timer_token
+    let due = keepalive_due(s)
+    if due != NO_DEADLINE {
+        heap_push(mut b.timers, TimerItem { due: due, handle: s.handle, token: s.timer_token })
+    }
+}
+
+priv fn timer_valid(b: Broker, item: TimerItem) -> bool {
+    let .Some(slot) = find_slot(b, item.handle) else { return false }
+    if slot >= b.sessions.len() || !b.sessions[slot].alive {
+        return false
+    }
+    if b.sessions[slot].timer_token != item.token {
+        return false
+    }
+    if !b.sessions[slot].connected || b.sessions[slot].closing || b.sessions[slot].keepalive == 0 {
+        return false
+    }
+    let due = b.sessions[slot].last_packet_at + b.sessions[slot].keepalive.to_u64() * 1500
+    due == item.due
+}
+
+priv fn clean_timers(mut b: Broker) {
+    loop {
+        if b.timers.is_empty() {
+            break
+        }
+        let item = b.timers.view_of()[0]
+        if timer_valid(b, item) {
+            break
+        }
+        let _gone = heap_pop(mut b.timers)
+    }
+}
+
+/// Earliest time `tick` must run; `NO_DEADLINE` when no timer is pending.
+pub fn deadline(mut b: Broker) -> u64 {
+    clean_timers(mut b)
+    if b.timers.is_empty() {
+        NO_DEADLINE
+    } else {
+        b.timers.view_of()[0].due
+    }
+}
+
+/// Runs timers due at `now`: a client silent for 1.5x its keepalive is dropped and its will fires.
+pub fn tick(mut b: Broker, now: u64) {
+    loop {
+        clean_timers(mut b)
+        if b.timers.is_empty() {
+            break
+        }
+        let due = b.timers.view_of()[0].due
+        if due > now {
+            break
+        }
+        let popped = heap_pop(mut b.timers)
+        let .Some(item) = popped else { break }
+        if timer_valid(b, item) {
+            let removed = remove_session(mut b, item.handle)
+            if removed is .Some(s) {
+                let .Some(sess) = removed else { continue }
+                fire_will(mut b, move sess)
+            }
+        }
+    }
+}
+
+priv fn find_client_slot(b: Broker, client_id: str, except_handle: u64) -> Option<u64> {
+    let mapped = b.by_client.get_cloned_str(client_id)
+    if mapped is .Some(slot) {
+        let .Some(slot_id) = mapped else { return .None }
+        if slot_id < b.sessions.len() && b.sessions[slot_id].alive && b.sessions[slot_id].handle != except_handle {
+            return .Some(slot_id)
+        }
+    }
+    .None
+}
+
+priv fn process_inbox(mut b: Broker, mut s: Session, slot: u64, now: u64) {
+    let max_packet = b.limits.max_packet
+    loop {
+        if s.closing {
+            break
+        }
+        match peek_frame(s.inbox.view_of(), max_packet) {
             .NeedMore => break,
             .Bad => {
-                s.dead = true
+                s.closing = true
                 break
             },
             .Ready { kind, total, body_at } => {
@@ -185,16 +1212,19 @@ priv fn process_inbox(mut b: Broker, mut s: Session) {
                 }
                 s.inbox.consume(total)
                 match parsed {
-                    .Ok { packet } => handle_packet(mut b, mut s, move packet),
+                    .Ok { packet } => {
+                        s.last_packet_at = now
+                        handle_packet(mut b, mut s, slot, move packet)
+                    },
                     .Malformed => {
-                        s.dead = true
+                        s.closing = true
                         break
                     },
                     .Unsupported => {
                         if !s.connected {
-                            push_connack(mut s.outbox, false, 1)
+                            queue_connack(mut b, mut s, false, 1)
                         }
-                        s.dead = true
+                        s.closing = true
                         break
                     },
                 }
@@ -203,387 +1233,479 @@ priv fn process_inbox(mut b: Broker, mut s: Session) {
     }
 }
 
-priv fn handle_packet(mut b: Broker, mut s: Session, move packet: Packet) {
+priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Packet) {
+    let max_outbox = b.limits.max_outbox
     match move packet {
-        .Connect { client_id, clean, will } => {
+        .Connect { client_id, clean, will, keepalive } => {
             if s.connected {
-                s.dead = true
+                s.closing = true
                 return
             }
             let cid = client_id
             if cid.is_empty() {
                 if clean {
-                    b.next_id += 1
-                    cid = "tio-${b.next_id}"
+                    loop {
+                        b.next_id += 1
+                        let candidate = "tio-${b.next_id}"
+                        if find_client_slot(b, candidate, s.handle).is_none() {
+                            cid = candidate
+                            break
+                        }
+                    }
                 } else {
-                    push_connack(mut s.outbox, false, 2)
-                    s.dead = true
+                    queue_connack(mut b, mut s, false, 2)
+                    s.closing = true
                     return
                 }
             }
             // Take over: kick the existing connection with this client id.
             loop {
-                let .Some(other) = find_client(b, cid, s.handle) else { break }
-                let .Some(os) = take_session(mut b, other) else { break }
-                drop_with_will(mut b, move os)
+                let other = find_client_slot(b, cid, s.handle)
+                if other is .None {
+                    break
+                }
+                let .Some(other_slot) = other else { break }
+                let removed = remove_session_at(mut b, other_slot)
+                if removed is .None {
+                    break
+                }
+                let .Some(os) = removed else { break }
+                fire_will(mut b, move os)
             }
             s.client_id = cid
             s.connected = true
             s.will = will
-            push_connack(mut s.outbox, false, 0)
+            s.keepalive = keepalive
+            b.stored += s.client_id.len()
+            b.by_client.insert(s.client_id.clone(), slot)
+            queue_connack(mut b, mut s, false, 0)
         },
         .Publish { topic, payload, qos, retain, pkid } => {
             if !s.connected || qos == 2 {
-                s.dead = true
+                s.closing = true
                 return
             }
             if qos == 1 {
-                push_puback(mut s.outbox, pkid)
+                queue_puback(mut b, mut s, pkid)
             }
             if retain {
                 set_retained(mut b, topic, payload.view_of())
             }
-            route(mut b, topic, payload.view_of())
-            for _ in 0..match_count(s, topic) {
-                push_publish(mut s.outbox, topic, payload.view_of(), false)
+            let msg = alloc_message(mut b, move topic, move payload)
+            let n = route_message(mut b, msg, slot)
+            let k = 0
+            while k < n && !s.closing {
+                emit_msg(mut b, mut s, msg, false)
+                k += 1
             }
-            cap(mut s)
+            release_message(mut b, msg)
         },
         .Subscribe { pkid, filters } => {
             if !s.connected {
-                s.dead = true
+                s.closing = true
                 return
             }
             let codes: Vec<u8> = []
             let accepted: Vec<str> = []
             for req in move filters {
-                codes.push(0)
-                accepted.push(req.filter.clone())
-                if !s.filters.contains(req.filter.clone()) {
-                    s.filters.push(req.filter)
+                let existing = s.filters.contains(req.filter.clone())
+                if existing {
+                    codes.push(0)
+                    accepted.push(req.filter)
+                    continue
                 }
+                let flen = req.filter.len()
+                let over_subs = b.sub_count >= b.limits.max_subscriptions
+                let max_stored = b.limits.max_stored_bytes
+                let used = stored_bytes(b)
+                let over_stored = flen > max_stored || used > max_stored - flen
+                if over_subs || over_stored {
+                    codes.push(0x80)
+                    continue
+                }
+                sub_insert(mut b, slot, req.filter)
+                b.sub_count += 1
+                b.stored += flen
+                s.filters.push(req.filter.clone())
+                accepted.push(req.filter)
+                codes.push(0)
             }
-            push_suback(mut s.outbox, pkid, codes.view_of())
-            for filter in move accepted {
-                replay_retained(b, mut s, filter)
+            queue_suback(mut b, mut s, pkid, codes.view_of())
+            for i in 0..accepted.len() {
+                if s.closing {
+                    break
+                }
+                let filter = accepted[i].clone()
+                replay_retained(mut b, mut s, filter)
             }
-            cap(mut s)
+            cap(mut s, max_outbox)
         },
         .Unsubscribe { pkid, filters } => {
             if !s.connected {
-                s.dead = true
+                s.closing = true
                 return
             }
-            for filter in move filters {
-                remove_filter(mut s.filters, filter)
+            for i in 0..filters.len() {
+                let flen = filters[i].len()
+                let removed = remove_filter(mut s.filters, filters[i])
+                if removed {
+                    sub_remove(mut b, slot, filters[i])
+                    if b.sub_count > 0 {
+                        b.sub_count -= 1
+                    }
+                    if b.stored >= flen {
+                        b.stored -= flen
+                    } else {
+                        b.stored = 0
+                    }
+                }
             }
-            push_unsuback(mut s.outbox, pkid)
+            queue_unsuback(mut b, mut s, pkid)
+        },
+        .Puback { .. } => {
+            // Outbound QoS 1 is not implemented yet, so a valid PUBACK is just consumed.
+            if !s.connected {
+                s.closing = true
+            }
         },
         .Pingreq => {
             if !s.connected {
-                s.dead = true
+                s.closing = true
                 return
             }
-            push_pingresp(mut s.outbox)
+            queue_pingresp(mut b, mut s)
         },
         .Disconnect => {
             // A clean disconnect discards the will.
             s.will = .None
-            s.dead = true
+            s.closing = true
         },
     }
 }
 
-priv fn replay_retained(b: Broker, mut s: Session, filter: str) {
-    let rs = b.retained.view_of()
-    for j in 0..rs.len() {
-        if matches(filter, rs[j].topic) {
-            let payload = rs[j].payload.view_of()
-            push_publish(mut s.outbox, rs[j].topic, payload, true)
-        }
-    }
-}
-
-/// Empty payload clears the retained message for `topic`; anything else replaces it.
-priv fn set_retained(mut b: Broker, topic: str, payload: [u8]) {
-    let i = 0
-    while i < b.retained.len() {
-        if b.retained[i].topic == topic {
-            let gone: Option<Retained> = try { .Some(b.retained.swap_remove(i)?) } catch { std.NotFound {} => .None }
-            if gone is .None { i += 1 }
-        } else {
-            i += 1
-        }
-    }
-    if !payload.is_empty() {
-        b.retained.push(Retained { topic: topic.clone(), payload: payload.to_vec() })
-    }
-}
-
-priv fn remove_filter(mut xs: Vec<str>, x: str) {
+priv fn remove_filter(mut xs: Vec<str>, x: str) -> bool {
+    let removed = false
     let i = 0
     while i < xs.len() {
         if xs[i] == x {
-            let gone: Option<str> = try { .Some(xs.swap_remove(i)?) } catch { std.NotFound {} => .None }
-            if gone is .None { i += 1 }
+            let _gone = xs.try_remove(i)
+            removed = true
         } else {
             i += 1
         }
     }
-}
-
-/// Drops a session; if it had a will (no DISCONNECT cleared it), stores and publishes it.
-priv fn drop_with_will(mut b: Broker, move s: Session) {
-    if !s.connected {
-        return
-    }
-    let Session { will, .. } = move s
-    match move will {
-        .Some(w) => {
-            if w.retain {
-                set_retained(mut b, w.topic, w.payload.view_of())
-            }
-            route(mut b, w.topic, w.payload.view_of())
-        },
-        .None => (),
-    }
+    removed
 }
 
 test "connect handshake and client id rules" {
-    let b = Broker.new()
-    add(mut b, 1)
-    feed(mut b, 1, b"\x10\x0e\x00\x04MQTT\x04\x02\x00\x3c\x00\x02c1")
-    let o1 = take_outbox(mut b, 1)
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, b"\x10\x0e\x00\x04MQTT\x04\x02\x00\x3c\x00\x02c1", 0)
+    let o1 = take_out(mut b, 1)
     assert o1.view_of().eq(b"\x20\x02\x00\x00")
-    assert has(b, 1) && !is_dead(b, 1)
+    assert has(b, 1) && !is_closing(b, 1)
 
     // Empty client id with a clean session gets a generated id.
-    add(mut b, 2)
-    feed(mut b, 2, b"\x10\x0c\x00\x04MQTT\x04\x02\x00\x3c\x00\x00")
-    let o2 = take_outbox(mut b, 2)
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, b"\x10\x0c\x00\x04MQTT\x04\x02\x00\x3c\x00\x00", 0)
+    let o2 = take_out(mut b, 2)
     assert o2.view_of().eq(b"\x20\x02\x00\x00")
-    assert !is_dead(b, 2)
+    assert !is_closing(b, 2)
 
     // Empty client id without a clean session is rejected with code 2.
-    add(mut b, 3)
-    feed(mut b, 3, b"\x10\x0c\x00\x04MQTT\x04\x00\x00\x3c\x00\x00")
-    let o3 = take_outbox(mut b, 3)
+    assert open(mut b, 3, 0)
+    receive(mut b, 3, b"\x10\x0c\x00\x04MQTT\x04\x00\x00\x3c\x00\x00", 0)
+    let o3 = take_out(mut b, 3)
     assert o3.view_of().eq(b"\x20\x02\x00\x02")
-    assert is_dead(b, 3)
+    assert is_closing(b, 3)
 }
 
 test "first packet must be CONNECT and a second CONNECT is fatal" {
-    let b = Broker.new()
-    add(mut b, 1)
-    feed(mut b, 1, b"\x30\x03\x00\x01t")
-    assert is_dead(b, 1)
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, b"\x30\x03\x00\x01t", 0)
+    assert is_closing(b, 1)
 
-    add(mut b, 2)
-    feed(mut b, 2, b"\x10\x0e\x00\x04MQTT\x05\x02\x00\x3c\x00\x02c1")
-    let o = take_outbox(mut b, 2)
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, b"\x10\x0e\x00\x04MQTT\x05\x02\x00\x3c\x00\x02c1", 0)
+    let o = take_out(mut b, 2)
     assert o.view_of().eq(b"\x20\x02\x00\x01")
-    assert is_dead(b, 2)
+    assert is_closing(b, 2)
 
-    add(mut b, 3)
-    feed(mut b, 3, connect_pkt("c3"))
-    let o3 = take_outbox(mut b, 3)
+    assert open(mut b, 3, 0)
+    receive(mut b, 3, connect_pkt("c3"), 0)
+    let o3 = take_out(mut b, 3)
     assert o3.view_of().eq(b"\x20\x02\x00\x00")
-    feed(mut b, 3, connect_pkt("c3"))
-    assert is_dead(b, 3)
+    receive(mut b, 3, connect_pkt("c3"), 0)
+    assert is_closing(b, 3)
 }
 
 test "duplicate client id takes over the old connection" {
-    let b = Broker.new()
-    add(mut b, 1)
-    feed(mut b, 1, connect_pkt("dup"))
-    let _ = take_outbox(mut b, 1)
-    add(mut b, 2)
-    feed(mut b, 2, connect_pkt("dup"))
-    let o = take_outbox(mut b, 2)
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("dup"), 0)
+    let _ = take_out(mut b, 1)
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_pkt("dup"), 0)
+    let o = take_out(mut b, 2)
     assert o.view_of().eq(b"\x20\x02\x00\x00")
     assert !has(b, 1) && has(b, 2)
 }
 
 test "subscribe matches wildcards and routes publishes" {
-    let b = Broker.new()
-    add(mut b, 1)
-    feed(mut b, 1, connect_pkt("sub"))
-    let _ = take_outbox(mut b, 1)
-    feed(mut b, 1, subscribe_pkt(5, "a/+/c", 2))
-    let suback = take_outbox(mut b, 1)
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("sub"), 0)
+    let _ = take_out(mut b, 1)
+    receive(mut b, 1, subscribe_pkt(5, "a/+/c", 2), 0)
+    let suback = take_out(mut b, 1)
     assert suback.view_of().eq(b"\x90\x03\x00\x05\x00")
 
-    add(mut b, 2)
-    feed(mut b, 2, connect_pkt("pub"))
-    let _ = take_outbox(mut b, 2)
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_pkt("pub"), 0)
+    let _ = take_out(mut b, 2)
 
-    feed(mut b, 2, publish_pkt("a/b/c", "hi"))
-    let got = take_outbox(mut b, 1)
+    receive(mut b, 2, publish_pkt("a/b/c", "hi"), 0)
+    let got = take_out(mut b, 1)
     assert got.view_of().eq(b"\x30\x09\x00\x05a/b/chi")
-    let own = take_outbox(mut b, 2)
+    let own = take_out(mut b, 2)
     assert own.is_empty()
 
-    feed(mut b, 2, publish_pkt("a/b/d", "no"))
-    let none = take_outbox(mut b, 1)
+    receive(mut b, 2, publish_pkt("a/b/d", "no"), 0)
+    let none = take_out(mut b, 1)
     assert none.is_empty()
 
-    feed(mut b, 1, unsubscribe_pkt(6, "a/+/c"))
-    let unsuback = take_outbox(mut b, 1)
+    receive(mut b, 1, unsubscribe_pkt(6, "a/+/c"), 0)
+    let unsuback = take_out(mut b, 1)
     assert unsuback.view_of().eq(b"\xb0\x02\x00\x06")
-    feed(mut b, 2, publish_pkt("a/b/c", "hi"))
-    let after = take_outbox(mut b, 1)
+    receive(mut b, 2, publish_pkt("a/b/c", "hi"), 0)
+    let after = take_out(mut b, 1)
     assert after.is_empty()
 }
 
 test "qos1 publish is acknowledged and delivered at qos0; qos2 closes" {
-    let b = Broker.new()
-    add(mut b, 1)
-    feed(mut b, 1, connect_pkt("sub"))
-    let _ = take_outbox(mut b, 1)
-    feed(mut b, 1, subscribe_pkt(1, "t", 1))
-    let _ = take_outbox(mut b, 1)
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("sub"), 0)
+    let _ = take_out(mut b, 1)
+    receive(mut b, 1, subscribe_pkt(1, "t", 1), 0)
+    let _ = take_out(mut b, 1)
 
-    add(mut b, 2)
-    feed(mut b, 2, connect_pkt("pub"))
-    let _ = take_outbox(mut b, 2)
-    feed(mut b, 2, b"\x32\x06\x00\x01t\x00\x09x")
-    let ack = take_outbox(mut b, 2)
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_pkt("pub"), 0)
+    let _ = take_out(mut b, 2)
+    receive(mut b, 2, b"\x32\x06\x00\x01t\x00\x09x", 0)
+    let ack = take_out(mut b, 2)
     assert ack.view_of().eq(b"\x40\x02\x00\x09")
-    let got = take_outbox(mut b, 1)
+    let got = take_out(mut b, 1)
     assert got.view_of().eq(b"\x30\x04\x00\x01tx")
 
-    feed(mut b, 2, b"\x34\x06\x00\x01t\x00\x0ax")
-    assert is_dead(b, 2)
+    receive(mut b, 2, b"\x34\x06\x00\x01t\x00\x0ax", 0)
+    assert is_closing(b, 2)
 }
 
 test "invalid subscribe filter closes the connection" {
-    let b = Broker.new()
-    add(mut b, 1)
-    feed(mut b, 1, connect_pkt("c1"))
-    let _ = take_outbox(mut b, 1)
-    feed(mut b, 1, subscribe_pkt(7, "a/#/b", 0))
-    assert is_dead(b, 1)
-    assert take_outbox(mut b, 1).is_empty()
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("c1"), 0)
+    let _ = take_out(mut b, 1)
+    receive(mut b, 1, subscribe_pkt(7, "a/#/b", 0), 0)
+    assert is_closing(b, 1)
+    assert take_out(mut b, 1).is_empty()
 }
 
 test "retained messages replay, update and clear" {
-    let b = Broker.new()
-    add(mut b, 1)
-    feed(mut b, 1, connect_pkt("pub"))
-    let _ = take_outbox(mut b, 1)
-    feed(mut b, 1, publish_retain_pkt("r/1", "v", true))
-    assert take_outbox(mut b, 1).is_empty()
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("pub"), 0)
+    let _ = take_out(mut b, 1)
+    receive(mut b, 1, publish_retain_pkt("r/1", "v", true), 0)
+    assert take_out(mut b, 1).is_empty()
 
-    add(mut b, 2)
-    feed(mut b, 2, connect_pkt("sub"))
-    let _ = take_outbox(mut b, 2)
-    feed(mut b, 2, subscribe_pkt(3, "r/#", 0))
-    let got = take_outbox(mut b, 2)
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_pkt("sub"), 0)
+    let _ = take_out(mut b, 2)
+    receive(mut b, 2, subscribe_pkt(3, "r/#", 0), 0)
+    let got = take_out(mut b, 2)
     assert got.view_of().eq(b"\x90\x03\x00\x03\x00\x31\x06\x00\x03r/1v")
 
     // A live publish reaches current subscribers with retain = 0.
-    feed(mut b, 1, publish_retain_pkt("r/1", "v2", true))
-    let live = take_outbox(mut b, 2)
+    receive(mut b, 1, publish_retain_pkt("r/1", "v2", true), 0)
+    let live = take_out(mut b, 2)
     assert live.view_of().eq(b"\x30\x07\x00\x03r/1v2")
 
     // A new subscriber sees the updated retained message.
-    add(mut b, 3)
-    feed(mut b, 3, connect_pkt("sub2"))
-    let _ = take_outbox(mut b, 3)
-    feed(mut b, 3, subscribe_pkt(4, "r/1", 0))
-    let got2 = take_outbox(mut b, 3)
+    assert open(mut b, 3, 0)
+    receive(mut b, 3, connect_pkt("sub2"), 0)
+    let _ = take_out(mut b, 3)
+    receive(mut b, 3, subscribe_pkt(4, "r/1", 0), 0)
+    let got2 = take_out(mut b, 3)
     assert got2.view_of().eq(b"\x90\x03\x00\x04\x00\x31\x07\x00\x03r/1v2")
 
     // Empty retained payload clears; current subscribers still receive it once.
-    feed(mut b, 1, publish_retain_pkt("r/1", "", true))
-    let cleared = take_outbox(mut b, 2)
+    receive(mut b, 1, publish_retain_pkt("r/1", "", true), 0)
+    let cleared = take_out(mut b, 2)
     assert cleared.view_of().eq(b"\x30\x05\x00\x03r/1")
-    add(mut b, 4)
-    feed(mut b, 4, connect_pkt("sub3"))
-    let _ = take_outbox(mut b, 4)
-    feed(mut b, 4, subscribe_pkt(5, "r/#", 0))
-    let none = take_outbox(mut b, 4)
+    assert open(mut b, 4, 0)
+    receive(mut b, 4, connect_pkt("sub3"), 0)
+    let _ = take_out(mut b, 4)
+    receive(mut b, 4, subscribe_pkt(5, "r/#", 0), 0)
+    let none = take_out(mut b, 4)
     assert none.view_of().eq(b"\x90\x03\x00\x05\x00")
 }
 
 test "will fires on abnormal close and takeover, not on DISCONNECT" {
-    let b = Broker.new()
-    add(mut b, 1)
-    feed(mut b, 1, connect_pkt("sub"))
-    let _ = take_outbox(mut b, 1)
-    feed(mut b, 1, subscribe_pkt(1, "w/#", 0))
-    let _ = take_outbox(mut b, 1)
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("sub"), 0)
+    let _ = take_out(mut b, 1)
+    receive(mut b, 1, subscribe_pkt(1, "w/#", 0), 0)
+    let _ = take_out(mut b, 1)
 
-    add(mut b, 2)
-    feed(mut b, 2, connect_will_pkt("v1", "w/x", "bye", false))
-    let _ = take_outbox(mut b, 2)
-    remove(mut b, 2)
-    let got = take_outbox(mut b, 1)
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_will_pkt("v1", "w/x", "bye", false), 0)
+    let _ = take_out(mut b, 2)
+    closed(mut b, 2, 0)
+    let got = take_out(mut b, 1)
     assert got.view_of().eq(b"\x30\x08\x00\x03w/xbye")
 
-    add(mut b, 3)
-    feed(mut b, 3, connect_will_pkt("v2", "w/x", "no", false))
-    let _ = take_outbox(mut b, 3)
-    feed(mut b, 3, b"\xe0\x00")
-    remove(mut b, 3)
-    assert take_outbox(mut b, 1).is_empty()
+    assert open(mut b, 3, 0)
+    receive(mut b, 3, connect_will_pkt("v2", "w/x", "no", false), 0)
+    let _ = take_out(mut b, 3)
+    receive(mut b, 3, b"\xe0\x00", 0)
+    closed(mut b, 3, 0)
+    assert take_out(mut b, 1).is_empty()
 
     // Takeover publishes the old connection's will.
-    add(mut b, 4)
-    feed(mut b, 4, connect_will_pkt("wv", "w/y", "k", false))
-    let _ = take_outbox(mut b, 4)
-    add(mut b, 5)
-    feed(mut b, 5, connect_pkt("wv"))
-    let _ = take_outbox(mut b, 5)
-    let kicked = take_outbox(mut b, 1)
+    assert open(mut b, 4, 0)
+    receive(mut b, 4, connect_will_pkt("wv", "w/y", "k", false), 0)
+    let _ = take_out(mut b, 4)
+    assert open(mut b, 5, 0)
+    receive(mut b, 5, connect_pkt("wv"), 0)
+    let _ = take_out(mut b, 5)
+    let kicked = take_out(mut b, 1)
     assert kicked.view_of().eq(b"\x30\x06\x00\x03w/yk")
     assert !has(b, 4) && has(b, 5)
 
     // A retained will is stored for later subscribers.
-    add(mut b, 6)
-    feed(mut b, 6, connect_will_pkt("v3", "w/r", "last", true))
-    let _ = take_outbox(mut b, 6)
-    remove(mut b, 6)
-    let live = take_outbox(mut b, 1)
+    assert open(mut b, 6, 0)
+    receive(mut b, 6, connect_will_pkt("v3", "w/r", "last", true), 0)
+    let _ = take_out(mut b, 6)
+    closed(mut b, 6, 0)
+    let live = take_out(mut b, 1)
     assert live.view_of().eq(b"\x30\x09\x00\x03w/rlast")
-    add(mut b, 7)
-    feed(mut b, 7, connect_pkt("late"))
-    let _ = take_outbox(mut b, 7)
-    feed(mut b, 7, subscribe_pkt(9, "w/r", 0))
-    let replay = take_outbox(mut b, 7)
+    assert open(mut b, 7, 0)
+    receive(mut b, 7, connect_pkt("late"), 0)
+    let _ = take_out(mut b, 7)
+    receive(mut b, 7, subscribe_pkt(9, "w/r", 0), 0)
+    let replay = take_out(mut b, 7)
     assert replay.view_of().eq(b"\x90\x03\x00\x09\x00\x31\x09\x00\x03w/rlast")
 }
 
 test "overlapping subscriptions each get a copy, like Mosquitto" {
-    let b = Broker.new()
-    add(mut b, 1)
-    feed(mut b, 1, connect_pkt("sub"))
-    let _ = take_outbox(mut b, 1)
-    feed(mut b, 1, subscribe_pkt(1, "a/#", 0))
-    let _ = take_outbox(mut b, 1)
-    feed(mut b, 1, subscribe_pkt(2, "a/b", 0))
-    let _ = take_outbox(mut b, 1)
-    add(mut b, 2)
-    feed(mut b, 2, connect_pkt("pub"))
-    let _ = take_outbox(mut b, 2)
-    feed(mut b, 2, publish_pkt("a/b", "hi"))
-    let got = take_outbox(mut b, 1)
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("sub"), 0)
+    let _ = take_out(mut b, 1)
+    receive(mut b, 1, subscribe_pkt(1, "a/#", 0), 0)
+    let _ = take_out(mut b, 1)
+    receive(mut b, 1, subscribe_pkt(2, "a/b", 0), 0)
+    let _ = take_out(mut b, 1)
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_pkt("pub"), 0)
+    let _ = take_out(mut b, 2)
+    receive(mut b, 2, publish_pkt("a/b", "hi"), 0)
+    let got = take_out(mut b, 1)
     assert got.view_of().eq(b"\x30\x07\x00\x03a/bhi\x30\x07\x00\x03a/bhi")
 }
 
 test "ping and unsplit packets across feeds" {
-    let b = Broker.new()
-    add(mut b, 1)
+    let b = new_broker()
+    assert open(mut b, 1, 0)
     let hello = connect_pkt("c1")
-    feed(mut b, 1, hello.view_range(0, 3))
-    assert take_outbox(mut b, 1).is_empty()
-    feed(mut b, 1, hello.view_range(3, hello.len()))
-    let o = take_outbox(mut b, 1)
+    receive(mut b, 1, hello.view_range(0, 3), 0)
+    assert take_out(mut b, 1).is_empty()
+    receive(mut b, 1, hello.view_range(3, hello.len()), 0)
+    let o = take_out(mut b, 1)
     assert o.view_of().eq(b"\x20\x02\x00\x00")
-    feed(mut b, 1, b"\xc0\x00")
-    let pong = take_outbox(mut b, 1)
+    receive(mut b, 1, b"\xc0\x00", 0)
+    let pong = take_out(mut b, 1)
     assert pong.view_of().eq(b"\xd0\x00")
-    assert !is_dead(b, 1)
+    assert !is_closing(b, 1)
+}
+
+test "outbox cap counts bytes not yet reported written" {
+    let b = Broker.new(Limits { max_packet: MAX_PACKET, max_outbox: 16, max_inbox: MAX_PACKET + 4096 + 8, ..Limits.standard() }, test_seed())
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("c1"), 0)
+    let connack = take_out(mut b, 1)
+    wrote(mut b, 1, connack.len(), 0)
+    receive(mut b, 1, subscribe_pkt(1, "a", 0), 0)
+    let suback = take_out(mut b, 1)
+    wrote(mut b, 1, suback.len(), 0)
+    // 13-byte PUBLISH fits; a second one exceeds 16 bytes and closes the session.
+    receive(mut b, 1, publish_pkt("a", "12345678"), 0)
+    assert !is_closing(b, 1)
+    let first = take_out(mut b, 1)
+    assert first.len() == 13
+    // Not reporting the write makes the inflight bytes count against the cap.
+    receive(mut b, 1, publish_pkt("a", "12345678"), 0)
+    assert is_closing(b, 1)
+}
+
+priv fn new_broker() -> Broker {
+    Broker.new(Limits.standard(), test_seed())
+}
+
+priv fn test_seed() -> [u8; 16] {
+    b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10"
+}
+
+test "keepalive 1.5x drops the client and fires its will" {
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("watch"), 0)
+    let _ = take_out(mut b, 1)
+    receive(mut b, 1, subscribe_pkt(1, "w/#", 0), 0)
+    let _ = take_out(mut b, 1)
+
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_ka_will_pkt("v", 10, "w/x", "bye"), 0)
+    let _ = take_out(mut b, 2)
+    // 10 s keepalive -> deadline 15000 ms after the last packet.
+    assert deadline(mut b) == 15000
+    tick(mut b, 14999)
+    assert has(b, 2)
+    let nothing = take_out(mut b, 1)
+    assert nothing.is_empty()
+    tick(mut b, 15000)
+    assert !has(b, 2)
+    let got = take_out(mut b, 1)
+    assert got.view_of().eq(b"\x30\x08\x00\x03w/xbye")
+    // Only the watcher (keepalive 60) is left: its deadline is 90000.
+    assert deadline(mut b) == 90000
+}
+
+test "keepalive 0 never times out; traffic resets the timer" {
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_ka_pkt("zero", 0), 0)
+    let _ = take_out(mut b, 1)
+    assert deadline(mut b) == NO_DEADLINE
+    tick(mut b, 1000000000)
+    assert has(b, 1)
+
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_ka_pkt("ten", 10), 0)
+    let _ = take_out(mut b, 2)
+    assert deadline(mut b) == 15000
+    receive(mut b, 2, b"\xc0\x00", 14000)
+    let _ = take_out(mut b, 2)
+    assert deadline(mut b) == 14000 + 15000
+    tick(mut b, 15000)
+    assert has(b, 2)
+    tick(mut b, 29000)
+    assert !has(b, 2)
 }
 
 /// CONNECT with client id `id`, clean session on, no will.
@@ -657,4 +1779,1012 @@ priv fn unsubscribe_pkt(pkid: u16, filter: str) -> std.bytes.Bytes {
     out.push_u16_be(filter.len().to_u16())
     out.push_str(filter)
     out
+}
+
+/// CONNECT with explicit keepalive seconds, clean session on, no will.
+priv fn connect_ka_pkt(id: str, ka: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x10)
+    push_remaining(mut out, 12 + id.len())
+    out.push_u16_be(4)
+    out.push_str("MQTT")
+    out.push_byte(4)
+    out.push_byte(2)
+    out.push_u16_be(ka)
+    out.push_u16_be(id.len().to_u16())
+    out.push_str(id)
+    out
+}
+
+/// CONNECT with explicit keepalive and a QoS 0 will (no retain).
+priv fn connect_ka_will_pkt(id: str, ka: u16, wtopic: str, wpayload: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let remaining = 12 + id.len() + 2 + wtopic.len() + 2 + wpayload.len()
+    out.push_byte(0x10)
+    push_remaining(mut out, remaining)
+    out.push_u16_be(4)
+    out.push_str("MQTT")
+    out.push_byte(4)
+    out.push_byte(0x06)
+    out.push_u16_be(ka)
+    out.push_u16_be(id.len().to_u16())
+    out.push_str(id)
+    out.push_u16_be(wtopic.len().to_u16())
+    out.push_str(wtopic)
+    out.push_u16_be(wpayload.len().to_u16())
+    out.push_str(wpayload)
+    out
+}
+
+
+test "three subscribers all receive and publisher self gets one copy per subscription" {
+    let b = new_broker()
+    for h in 1..=3 {
+        assert open(mut b, h, 0)
+        receive(mut b, h, connect_pkt("s${h}"), 0)
+        let _ = take_out(mut b, h)
+        receive(mut b, h, subscribe_pkt(1, "t/#", 0), 0)
+        let _ = take_out(mut b, h)
+    }
+    assert open(mut b, 4, 0)
+    receive(mut b, 4, connect_pkt("pub"), 0)
+    let _ = take_out(mut b, 4)
+    receive(mut b, 4, subscribe_pkt(2, "t/x", 0), 0)
+    let _ = take_out(mut b, 4)
+
+    // Publisher is subscribed once; it must get exactly one copy, and so must each of the 3 others.
+    receive(mut b, 4, publish_pkt("t/x", "hi"), 0)
+    let want = publish_pkt("t/x", "hi")
+    for h in 1..=4 {
+        let got = take_out(mut b, h)
+        assert got.view_of().eq(want.view_of())
+    }
+
+    // Two matching subscriptions on the publisher yield two copies, like Mosquitto.
+    receive(mut b, 4, subscribe_pkt(3, "t/#", 0), 0)
+    let _ = take_out(mut b, 4)
+    receive(mut b, 4, publish_pkt("t/x", "again"), 0)
+    let want2 = publish_pkt("t/x", "again")
+    let self_out = take_out(mut b, 4)
+    assert self_out.view_of().eq(b"\x30\x0a\x00\x03t/xagain\x30\x0a\x00\x03t/xagain")
+    assert want2.view_of().eq(b"\x30\x0a\x00\x03t/xagain")
+    for h in 1..=3 {
+        let got = take_out(mut b, h)
+        assert got.view_of().eq(want2.view_of())
+    }
+}
+
+test "multiple filters ack in order and replay retained; resubscribe replays again" {
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("pub"), 0)
+    let _ = take_out(mut b, 1)
+    receive(mut b, 1, publish_retain_pkt("r/a", "1", true), 0)
+    receive(mut b, 1, publish_retain_pkt("r/b", "2", true), 0)
+    assert take_out(mut b, 1).is_empty()
+
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_pkt("sub"), 0)
+    let _ = take_out(mut b, 2)
+    let sub = std.bytes.Bytes.new()
+    sub.push_byte(0x82)
+    push_remaining(mut sub, 14)
+    sub.push_u16_be(7)
+    sub.push_u16_be(3)
+    sub.push_str("r/a")
+    sub.push_byte(0)
+    sub.push_u16_be(3)
+    sub.push_str("r/#")
+    sub.push_byte(0)
+    receive(mut b, 2, sub.view_of(), 0)
+    let got = take_out(mut b, 2)
+    let want = std.bytes.Bytes.new()
+    push_suback(mut want, 7, b"\x00\x00")
+    push_publish(mut want, "r/a", b"1", true)
+    push_publish(mut want, "r/a", b"1", true)
+    push_publish(mut want, "r/b", b"2", true)
+    assert got.view_of().eq(want.view_of())
+
+    // Re-subscribing to the same filter sends the retained message again.
+    receive(mut b, 2, subscribe_pkt(8, "r/#", 0), 0)
+    let again = take_out(mut b, 2)
+    let want2 = std.bytes.Bytes.new()
+    push_suback(mut want2, 8, b"\x00")
+    push_publish(mut want2, "r/a", b"1", true)
+    push_publish(mut want2, "r/b", b"2", true)
+    assert again.view_of().eq(want2.view_of())
+}
+
+test "unsubscribe validates filters and unknown filters still ack; PUBACK is consumed" {
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("u1"), 0)
+    let _ = take_out(mut b, 1)
+    receive(mut b, 1, unsubscribe_pkt(5, "nope"), 0)
+    let ack = take_out(mut b, 1)
+    assert ack.view_of().eq(b"\xb0\x02\x00\x05")
+    assert !is_closing(b, 1)
+
+    receive(mut b, 1, b"\xa2\x09\x00\x06\x00\x05a/#/b", 0)
+    assert is_closing(b, 1)
+
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_pkt("u2"), 0)
+    let _ = take_out(mut b, 2)
+    receive(mut b, 2, b"\x40\x02\x00\x01", 0)
+    assert !is_closing(b, 2)
+    assert take_out(mut b, 2).is_empty()
+    receive(mut b, 2, b"\x40\x02\x00\x00", 0)
+    assert is_closing(b, 2)
+
+    assert open(mut b, 3, 0)
+    receive(mut b, 3, b"\x40\x02\x00\x01", 0)
+    assert is_closing(b, 3)
+}
+
+test "retained will with empty payload clears retained but publishes live" {
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("watch"), 0)
+    let _ = take_out(mut b, 1)
+    receive(mut b, 1, subscribe_pkt(1, "wl/#", 0), 0)
+    let _ = take_out(mut b, 1)
+
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_pkt("p"), 0)
+    let _ = take_out(mut b, 2)
+    receive(mut b, 2, publish_retain_pkt("wl/x", "old", true), 0)
+    let old_live = take_out(mut b, 1)
+    assert old_live.view_of().eq(b"\x30\x09\x00\x04wl/xold")
+
+    assert open(mut b, 3, 0)
+    receive(mut b, 3, connect_will_pkt("v", "wl/x", "", true), 0)
+    let _ = take_out(mut b, 3)
+    closed(mut b, 3, 0)
+    let cleared = take_out(mut b, 1)
+    let want = std.bytes.Bytes.new()
+    push_publish(mut want, "wl/x", b"", false)
+    assert cleared.view_of().eq(want.view_of())
+
+    assert open(mut b, 4, 0)
+    receive(mut b, 4, connect_pkt("late"), 0)
+    let _ = take_out(mut b, 4)
+    receive(mut b, 4, subscribe_pkt(2, "wl/#", 0), 0)
+    let late_out = take_out(mut b, 4)
+    assert late_out.view_of().eq(b"\x90\x03\x00\x02\x00")
+}
+
+test "generated client ids skip ids already in use" {
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("tio-1"), 0)
+    let _ = take_out(mut b, 1)
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, b"\x10\x0c\x00\x04MQTT\x04\x02\x00\x3c\x00\x00", 0)
+    let _ = take_out(mut b, 2)
+    assert has(b, 1) && has(b, 2)
+    let items = b.sessions.view_of()
+    let id2 = ""
+    for i in 0..items.len() {
+        if items[i].handle == 2 {
+            id2 = items[i].client_id
+        }
+    }
+    assert id2 == "tio-2"
+}
+
+test "malformed UTF-8 and control characters close the connection" {
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, b"\x10\x0f\x00\x04MQTT\x04\x02\x00\x3c\x00\x03a\x01b", 0)
+    assert is_closing(b, 1)
+    assert take_out(mut b, 1).is_empty()
+
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_pkt("c2"), 0)
+    let _ = take_out(mut b, 2)
+    // PUBLISH to "a\x01b"
+    receive(mut b, 2, b"\x30\x05\x00\x03a\x01b", 0)
+    assert is_closing(b, 2)
+
+    assert open(mut b, 3, 0)
+    receive(mut b, 3, connect_pkt("c3"), 0)
+    let _ = take_out(mut b, 3)
+    // SUBSCRIBE to "a\x7fb" (control char DEL).
+    receive(mut b, 3, b"\x82\x08\x00\x01\x00\x03a\x7fb\x00", 0)
+    assert is_closing(b, 3)
+}
+
+test "packet and inbox limits close sessions at the boundary" {
+    // Max packet limit: 32 bytes of remaining length is accepted, 33 closes.
+    let a = Broker.new(Limits { max_packet: 32, max_outbox: 1024, max_inbox: 4096, ..Limits.standard() }, test_seed())
+    assert open(mut a, 1, 0)
+    receive(mut a, 1, connect_pkt("c1"), 0)
+    assert !is_closing(a, 1)
+    let _ = take_out(mut a, 1)
+    receive(mut a, 1, publish_pkt("t", "12345678901234567890123456789"), 0)
+    assert !is_closing(a, 1)
+    receive(mut a, 1, b"\x30\x21", 0)
+    assert is_closing(a, 1)
+
+    // Max inbox limit: a fragmented packet under the limit is kept, over it closes.
+    let c = Broker.new(Limits { max_packet: 1024, max_outbox: 1024, max_inbox: 32, ..Limits.standard() }, test_seed())
+    assert open(mut c, 1, 0)
+    receive(mut c, 1, connect_pkt("c1"), 0)
+    assert !is_closing(c, 1)
+    let _ = take_out(mut c, 1)
+    receive(mut c, 1, b"\xc0", 0)
+    assert !is_closing(c, 1)
+    receive(mut c, 1, b"\x00", 0)
+    let pong = take_out(mut c, 1)
+    assert pong.view_of().eq(b"\xd0\x00")
+    receive(mut c, 1, publish_pkt("t", "12345678901234567890123456789"), 0)
+    assert is_closing(c, 1)
+}
+
+test "partial bytes do not reset keepalive; only complete packets do" {
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_ka_pkt("k", 10), 0)
+    let _ = take_out(mut b, 1)
+    assert deadline(mut b) == 15000
+    // One byte of a PUBLISH is not a complete Control Packet.
+    receive(mut b, 1, b"\x30", 14900)
+    assert deadline(mut b) == 15000
+    tick(mut b, 15000)
+    assert !has(b, 1)
+}
+
+test "retained replay stops appending once the outbox limit is exceeded" {
+    let b = Broker.new(Limits { max_packet: MAX_PACKET, max_outbox: 24, max_inbox: MAX_PACKET + 4096 + 8, ..Limits.standard() }, test_seed())
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("pub"), 0)
+    let _ = take_out(mut b, 1)
+    for i in 0..5 {
+        receive(mut b, 1, publish_retain_pkt("r/${i}", "value", true), 0)
+    }
+    let _ = take_out(mut b, 1)
+
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_pkt("sub"), 0)
+    let _ = take_out(mut b, 2)
+    receive(mut b, 2, subscribe_pkt(1, "r/#", 0), 0)
+    assert is_closing(b, 2)
+    let out = take_out(mut b, 2)
+    // SUBACK (5 bytes) + first retained (16 bytes) fits; the second pushes it over 24.
+    assert out.len() > 24 && out.len() <= 24 + 16
+}
+
+test "will fires on a protocol error, not on errors before CONNECT" {
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("watch"), 0)
+    let _ = take_out(mut b, 1)
+    receive(mut b, 1, subscribe_pkt(1, "pe/#", 0), 0)
+    let _ = take_out(mut b, 1)
+
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_will_pkt("v", "pe/x", "bad", false), 0)
+    let _ = take_out(mut b, 2)
+    // Reserved packet type 15 is malformed: the kernel marks closing, runtime close publishes the will.
+    receive(mut b, 2, b"\xf0\x00", 0)
+    assert is_closing(b, 2)
+    closed(mut b, 2, 0)
+    let got = take_out(mut b, 1)
+    assert got.view_of().eq(b"\x30\x09\x00\x04pe/xbad")
+
+    // A malformed CONNECT before a session exists has no will to publish.
+    assert open(mut b, 3, 0)
+    receive(mut b, 3, b"\x10\x02\x00\x00", 0)
+    assert is_closing(b, 3)
+    closed(mut b, 3, 0)
+    assert take_out(mut b, 1).is_empty()
+}
+
+priv fn drain_out(mut b: Broker, handle: u64) -> std.bytes.Bytes {
+    let out = take_out(mut b, handle)
+    if !out.is_empty() {
+        wrote(mut b, handle, out.len(), 0)
+    }
+    out
+}
+
+priv fn open_connected(mut b: Broker, handle: u64, id: str) {
+    assert open(mut b, handle, 0)
+    receive(mut b, handle, connect_pkt(id), 0)
+    let out = drain_out(mut b, handle)
+    assert out.view_of().eq(b"\x20\x02\x00\x00")
+}
+
+priv fn sub_code(mut b: Broker, handle: u64, pkid: u16, filter: str) -> u8 {
+    receive(mut b, handle, subscribe_pkt(pkid, filter, 0), 0)
+    let out = drain_out(mut b, handle)
+    assert out.len() >= 5
+    out.view_of()[4]
+}
+
+test "subscription trie matches matches and recycles nodes" {
+    let b = new_broker()
+    let filters: Vec<str> = ["a/+/c", "a/#", "$$SYS/#", "+/x"]
+    for i in 0..filters.len() {
+        open_connected(mut b, i + 1, "s${i}")
+        receive(mut b, i + 1, subscribe_pkt(1, filters[i], 0), 0)
+        let _ = drain_out(mut b, i + 1)
+    }
+    assert b.sub_count == 4
+    let topics: Vec<str> = [
+        "a/b/c",
+        "a/b",
+        "a",
+        "$$SYS/x",
+        "$$SYS",
+        "z/x",
+        "a/x",
+        "a/b/c/d",
+        "foobar",
+        "a/x/y",
+    ]
+    for ti in 0..topics.len() {
+        let counts = sub_match_counts(b, topics[ti])
+        for fi in 0..filters.len() {
+            let want: u64 = if matches(filters[fi], topics[ti]) { 1 } else { 0 }
+            let got: u64 = 0
+            for ci in 0..counts.len() {
+                if counts[ci].slot == fi {
+                    got = counts[ci].count
+                }
+            }
+            assert got == want
+        }
+    }
+    let nodes_before = b.sub_nodes.len()
+    for i in 0..filters.len() {
+        receive(mut b, i + 1, unsubscribe_pkt(2, filters[i]), 0)
+        let _ = drain_out(mut b, i + 1)
+    }
+    assert b.sub_count == 0
+    assert b.sub_nodes[0].children.len() == 0
+    assert b.sub_nodes.len() == nodes_before
+    assert b.sub_free.len() == nodes_before - 1
+    // Reusing freed nodes does not grow the slab.
+    receive(mut b, 1, subscribe_pkt(3, "q/r", 0), 0)
+    let _ = drain_out(mut b, 1)
+    assert b.sub_nodes.len() == nodes_before
+    assert b.sub_count == 1
+    // Re-subscribing the same filter does not duplicate the trie entry.
+    receive(mut b, 1, subscribe_pkt(4, "q/r", 0), 0)
+    let _ = drain_out(mut b, 1)
+    assert b.sub_count == 1
+}
+
+test "retained trie replays in storage order and prunes on clear" {
+    let b = new_broker()
+    open_connected(mut b, 1, "pub")
+    receive(mut b, 1, publish_retain_pkt("a/x", "1", true), 0)
+    receive(mut b, 1, publish_retain_pkt("b/1", "2", true), 0)
+    receive(mut b, 1, publish_retain_pkt("a/y", "3", true), 0)
+    receive(mut b, 1, publish_retain_pkt("a", "4", true), 0)
+    receive(mut b, 1, publish_retain_pkt("$$SYS/k", "s", true), 0)
+    assert b.ret_count == 5
+    assert b.ret_bytes == 21
+    assert drain_out(mut b, 1).is_empty()
+
+    open_connected(mut b, 2, "s1")
+    receive(mut b, 2, subscribe_pkt(1, "a/#", 0), 0)
+    let got1 = drain_out(mut b, 2)
+    let want1 = std.bytes.Bytes.new()
+    push_suback(mut want1, 1, b"\x00")
+    push_publish(mut want1, "a/x", b"1", true)
+    push_publish(mut want1, "a/y", b"3", true)
+    push_publish(mut want1, "a", b"4", true)
+    assert got1.view_of().eq(want1.view_of())
+
+    open_connected(mut b, 3, "s2")
+    receive(mut b, 3, subscribe_pkt(2, "#", 0), 0)
+    let got2 = drain_out(mut b, 3)
+    let want2 = std.bytes.Bytes.new()
+    push_suback(mut want2, 2, b"\x00")
+    push_publish(mut want2, "a/x", b"1", true)
+    push_publish(mut want2, "b/1", b"2", true)
+    push_publish(mut want2, "a/y", b"3", true)
+    push_publish(mut want2, "a", b"4", true)
+    assert got2.view_of().eq(want2.view_of())
+
+    open_connected(mut b, 4, "s3")
+    receive(mut b, 4, subscribe_pkt(3, "+/x", 0), 0)
+    let got3 = drain_out(mut b, 4)
+    let want3 = std.bytes.Bytes.new()
+    push_suback(mut want3, 3, b"\x00")
+    push_publish(mut want3, "a/x", b"1", true)
+    assert got3.view_of().eq(want3.view_of())
+
+    open_connected(mut b, 5, "s4")
+    receive(mut b, 5, subscribe_pkt(4, "$$SYS/#", 0), 0)
+    let got4 = drain_out(mut b, 5)
+    let want4 = std.bytes.Bytes.new()
+    push_suback(mut want4, 4, b"\x00")
+    push_publish(mut want4, "$$SYS/k", b"s", true)
+    assert got4.view_of().eq(want4.view_of())
+
+    // Clearing b/1 deletes its trie branches and frees both nodes.
+    receive(mut b, 1, publish_retain_pkt("b/1", "", true), 0)
+    assert b.ret_count == 4
+    assert b.ret_bytes == 17
+    assert b.ret_free.len() >= 2
+    assert b.ret_nodes[0].children.get_cloned_str("b").is_none()
+    open_connected(mut b, 6, "s5")
+    receive(mut b, 6, subscribe_pkt(5, "b/#", 0), 0)
+    let got5 = drain_out(mut b, 6)
+    let want5 = std.bytes.Bytes.new()
+    push_suback(mut want5, 5, b"\x00")
+    assert got5.view_of().eq(want5.view_of())
+
+    let topics: Vec<str> = ["a/x", "b/1", "a/y", "a", "$$SYS/k"]
+    for i in 0..topics.len() {
+        receive(mut b, 1, publish_retain_pkt(topics[i], "", true), 0)
+    }
+    assert b.ret_count == 0
+    assert b.ret_bytes == 0
+    assert b.ret_nodes[0].children.len() == 0
+    assert b.ret_free.len() == b.ret_nodes.len() - 1
+}
+
+test "session slab reuses slots and client id SecureMap takes over" {
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("dup"), 0)
+    let slot1 = find_slot(b, 1) ?? 999
+    assert slot1 == 0
+    assert b.by_client.get_cloned_str("dup") == .Some(slot1)
+    assert b.by_client.len() == 1
+    assert b.live_sessions == 1
+    let _ = drain_out(mut b, 1)
+
+    assert open(mut b, 2, 0)
+    let slot2 = find_slot(b, 2) ?? 999
+    receive(mut b, 2, connect_pkt("dup"), 0)
+    assert !has(b, 1) && has(b, 2)
+    assert b.live_sessions == 1
+    assert b.by_client.len() == 1
+    assert b.by_client.get_cloned_str("dup") == .Some(slot2)
+    assert slot1 != slot2
+    assert b.free_slots.len() == 1
+
+    // The freed slot is reused before the slab grows.
+    assert open(mut b, 3, 0)
+    let slot3 = find_slot(b, 3) ?? 999
+    assert slot3 == slot1
+    assert b.sessions.len() == 2
+    assert b.live_sessions == 2
+    assert !open(mut b, 3, 0)
+    assert b.live_sessions == 2
+
+    receive(mut b, 3, connect_pkt("uniq"), 0)
+    assert b.by_client.len() == 2
+    assert b.by_client.get_cloned_str("uniq") == .Some(slot3)
+    closed(mut b, 3, 0)
+    assert !has(b, 3) && b.live_sessions == 1
+    assert b.by_client.len() == 1 && !b.by_client.contains_str("uniq")
+
+    open_connected(mut b, 4, "dup")
+    assert !has(b, 2) && has(b, 4)
+    let slot4 = find_slot(b, 4) ?? 999
+    assert b.by_client.get_cloned_str("dup") == .Some(slot4)
+    assert b.live_sessions == 1
+    let _ = drain_out(mut b, 4)
+    closed(mut b, 4, 0)
+    assert b.by_client.len() == 0 && b.live_sessions == 0
+}
+
+test "message slab shares one payload, releases refs and orders control before publish" {
+    let b = new_broker()
+    open_connected(mut b, 1, "pub")
+    open_connected(mut b, 2, "subA")
+    open_connected(mut b, 3, "subB")
+    receive(mut b, 2, subscribe_pkt(1, "t/#", 0), 0)
+    let _ = drain_out(mut b, 2)
+    receive(mut b, 3, subscribe_pkt(2, "t/+", 0), 0)
+    let _ = drain_out(mut b, 3)
+    receive(mut b, 3, subscribe_pkt(3, "t/x", 0), 0)
+    let _ = drain_out(mut b, 3)
+    assert b.sub_count == 3
+
+    receive(mut b, 1, publish_pkt("t/x", "hello"), 0)
+    assert b.messages.len() == 1
+    assert b.messages[0].alive
+    assert b.messages[0].refs == 3
+    assert b.messages[0].topic == "t/x"
+    assert b.messages[0].payload.len() == 5
+
+    let a_out = drain_out(mut b, 2)
+    let want = publish_pkt("t/x", "hello")
+    assert a_out.view_of().eq(want.view_of())
+    assert b.messages[0].alive && b.messages[0].refs == 2
+
+    let b_out = drain_out(mut b, 3)
+    let want_b = std.bytes.Bytes.new()
+    push_publish(mut want_b, "t/x", b"hello", false)
+    push_publish(mut want_b, "t/x", b"hello", false)
+    assert b_out.view_of().eq(want_b.view_of())
+    assert !b.messages[0].alive && b.messages[0].refs == 0
+    assert b.messages[0].topic.is_empty() && b.messages[0].payload.is_empty()
+    assert b.msg_free.len() == 1
+
+    // Queued refs release when a receiver closes; a message lives until the last copy goes.
+    receive(mut b, 1, publish_pkt("t/x", "again"), 0)
+    assert b.messages.len() == 1 && b.messages[0].alive && b.messages[0].refs == 3
+    assert b.msg_free.is_empty()
+    closed(mut b, 2, 0)
+    assert b.messages[0].alive && b.messages[0].refs == 2
+    closed(mut b, 3, 0)
+    assert !b.messages[0].alive && b.msg_free.len() == 1
+    assert stored_bytes(b) == 3
+
+    // Takeover releases the replaced session's queued frame reference.
+    open_connected(mut b, 4, "taken")
+    receive(mut b, 4, subscribe_pkt(4, "z", 0), 0)
+    let _ = drain_out(mut b, 4)
+    receive(mut b, 1, publish_pkt("z", "payload"), 0)
+    assert b.messages[0].alive && b.messages[0].refs == 1
+    open_connected(mut b, 5, "taken")
+    assert !has(b, 4) && has(b, 5)
+    assert !b.messages[0].alive
+    assert b.msg_free.len() == 1
+    closed(mut b, 5, 0)
+
+    // A closing session still holds its queued frame ref until closed() releases it.
+    open_connected(mut b, 7, "closeq")
+    receive(mut b, 7, subscribe_pkt(6, "c", 0), 0)
+    let _ = drain_out(mut b, 7)
+    receive(mut b, 1, publish_pkt("c", "x"), 0)
+    assert b.messages.len() == 1 && b.messages[0].alive && b.messages[0].refs == 1
+    receive(mut b, 7, b"\xe0\x00", 0)
+    assert is_closing(b, 7) && b.messages[0].alive && b.messages[0].refs == 1
+    closed(mut b, 7, 0)
+    assert !b.messages[0].alive && b.msg_free.len() == 1
+
+    // QoS 1 PUBACK is queued before the publisher's self-subscription copy.
+    open_connected(mut b, 6, "self")
+    receive(mut b, 6, subscribe_pkt(5, "s", 0), 0)
+    let _ = drain_out(mut b, 6)
+    receive(mut b, 6, b"\x32\x06\x00\x01s\x00\x09v", 0)
+    let out = drain_out(mut b, 6)
+    let want_self = std.bytes.Bytes.new()
+    push_puback(mut want_self, 9)
+    push_publish(mut want_self, "s", b"v", false)
+    assert out.view_of().eq(want_self.view_of())
+    assert !b.messages[0].alive
+}
+
+test "timer heap variant setup" {
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_ka_pkt("ka20", 20), 0)
+    let _ = drain_out(mut b, 1)
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_ka_pkt("ka10", 10), 0)
+    let _ = drain_out(mut b, 2)
+    assert open(mut b, 3, 0)
+    receive(mut b, 3, connect_ka_pkt("ka0", 0), 0)
+    let _ = drain_out(mut b, 3)
+    assert deadline(mut b) == 15000
+    receive(mut b, 2, b"\xc0\x00", 10000)
+    let _ = drain_out(mut b, 2)
+    // Refreshing h2 left a stale 15000 timer behind; deadline skips it.
+    assert deadline(mut b) == 25000
+    tick(mut b, 24999)
+    assert has(b, 1) && has(b, 2) && has(b, 3)
+    tick(mut b, 25000)
+    assert has(b, 1) && !has(b, 2) && has(b, 3)
+    assert deadline(mut b) == 30000
+    closed(mut b, 1, 0)
+    assert deadline(mut b) == NO_DEADLINE
+    tick(mut b, 1000000000)
+    assert has(b, 3)
+
+    let c = new_broker()
+    for h in 1..=4 {
+        assert open(mut c, h, 0)
+        receive(mut c, h, connect_ka_pkt("m${h}", 5), 0)
+        let _ = drain_out(mut c, h)
+    }
+    assert deadline(mut c) == 7500
+    tick(mut c, 7499)
+    for h in 1..=4 {
+        assert has(c, h)
+    }
+    tick(mut c, 7500)
+    for h in 1..=4 {
+        assert !has(c, h)
+    }
+    assert deadline(mut c) == NO_DEADLINE
+    assert c.timers.is_empty()
+
+    // Takeover removes the old keepalive deadline; repeated activity leaves one live timer.
+    let d = new_broker()
+    assert open(mut d, 1, 0)
+    receive(mut d, 1, connect_ka_pkt("dup", 10), 0)
+    let _ = drain_out(mut d, 1)
+    assert deadline(mut d) == 15000
+    assert open(mut d, 2, 0)
+    receive(mut d, 2, connect_ka_pkt("dup", 20), 1000)
+    let _ = drain_out(mut d, 2)
+    assert !has(d, 1) && has(d, 2)
+    assert deadline(mut d) == 31000
+    tick(mut d, 15000)
+    assert has(d, 2)
+    tick(mut d, 31000)
+    assert !has(d, 2) && deadline(mut d) == NO_DEADLINE
+
+    let e = new_broker()
+    assert open(mut e, 1, 0)
+    receive(mut e, 1, connect_ka_pkt("ka10", 10), 0)
+    let _ = drain_out(mut e, 1)
+    for i in 1..=5 {
+        receive(mut e, 1, b"\xc0\x00", i * 1000)
+        let _ = drain_out(mut e, 1)
+    }
+    assert e.timers.len() == 1
+    assert deadline(mut e) == 20000
+    tick(mut e, 20000)
+    assert !has(e, 1) && deadline(mut e) == NO_DEADLINE
+
+    let f = new_broker()
+    assert open(mut f, 1, 0)
+    receive(mut f, 1, connect_ka_pkt("closing", 10), 0)
+    let _ = drain_out(mut f, 1)
+    assert deadline(mut f) == 15000
+    receive(mut f, 1, b"\xe0\x00", 0)
+    assert is_closing(f, 1)
+    assert deadline(mut f) == NO_DEADLINE
+    tick(mut f, 15000)
+    assert has(f, 1)
+    closed(mut f, 1, 0)
+    assert !has(f, 1) && deadline(mut f) == NO_DEADLINE
+}
+
+test "stored bytes are exact through queue, take_out, wrote, unsubscribe, retain clear and close" {
+    let b = new_broker()
+    assert stored_bytes(b) == 0
+    assert open(mut b, 1, 0)
+    assert stored_bytes(b) == 0
+    receive(mut b, 1, connect_pkt("cid"), 0) // id 3 + CONNACK 4
+    assert stored_bytes(b) == 7
+    let connack = take_out(mut b, 1)
+    assert connack.len() == 4 && stored_bytes(b) == 7
+    wrote(mut b, 1, 4, 0)
+    assert stored_bytes(b) == 3
+
+    receive(mut b, 1, subscribe_pkt(1, "a/b", 0), 0) // id 3 + filter 3 + SUBACK 5
+    assert stored_bytes(b) == 11
+    let suback = take_out(mut b, 1)
+    assert suback.len() == 5 && stored_bytes(b) == 11
+    wrote(mut b, 1, 5, 0)
+    assert stored_bytes(b) == 6
+
+    receive(mut b, 1, publish_retain_pkt("r/1", "xy", true), 0) // retained 3 + 2
+    assert b.ret_count == 1 && b.ret_bytes == 5
+    assert stored_bytes(b) == 11
+
+    receive(mut b, 1, subscribe_pkt(2, "r/#", 0), 0)
+    // id 3 + filters 6 + retained 5 + outbox SUBACK(5) + retained PUBLISH(9)
+    assert stored_bytes(b) == 28
+    let out = take_out(mut b, 1)
+    assert out.len() == 14 && stored_bytes(b) == 28
+    wrote(mut b, 1, 14, 0)
+    assert stored_bytes(b) == 14
+
+    receive(mut b, 1, unsubscribe_pkt(3, "a/b"), 0)
+    assert stored_bytes(b) == 15
+    let unsub = take_out(mut b, 1)
+    assert unsub.len() == 4 && stored_bytes(b) == 15
+    wrote(mut b, 1, 4, 0)
+    assert stored_bytes(b) == 11
+
+    receive(mut b, 1, publish_retain_pkt("r/1", "", true), 0)
+    // Clearing retained frees 5; the live empty-payload publish queues 7 bytes to self.
+    assert b.ret_count == 0 && b.ret_bytes == 0
+    assert stored_bytes(b) == 13
+    let live = take_out(mut b, 1)
+    assert live.len() == 7 && stored_bytes(b) == 13
+    wrote(mut b, 1, 7, 0)
+    assert stored_bytes(b) == 6
+
+    receive(mut b, 1, unsubscribe_pkt(4, "r/#"), 0)
+    assert stored_bytes(b) == 7
+    let unsub2 = take_out(mut b, 1)
+    assert unsub2.len() == 4
+    wrote(mut b, 1, 4, 0)
+    assert stored_bytes(b) == 3
+
+    receive(mut b, 1, b"\xe0\x00", 0)
+    assert is_closing(b, 1) && stored_bytes(b) == 3
+    closed(mut b, 1, 0)
+    assert stored_bytes(b) == 0 && !has(b, 1)
+
+    // Duplicate subscriptions do not grow accounting; closing releases everything.
+    open_connected(mut b, 2, "cid2")
+    assert stored_bytes(b) == 4
+    receive(mut b, 2, subscribe_pkt(5, "f", 0), 0)
+    assert stored_bytes(b) == 10
+    let _ = drain_out(mut b, 2)
+    assert stored_bytes(b) == 5
+    receive(mut b, 2, subscribe_pkt(6, "f", 0), 0)
+    assert stored_bytes(b) == 10 && b.sub_count == 1
+    let _ = drain_out(mut b, 2)
+    assert stored_bytes(b) == 5
+    receive(mut b, 2, unsubscribe_pkt(7, "f"), 0)
+    assert stored_bytes(b) == 8
+    let _ = drain_out(mut b, 2)
+    assert stored_bytes(b) == 4 && b.sub_count == 0
+    closed(mut b, 2, 0)
+    assert stored_bytes(b) == 0
+}
+
+test "session and subscription caps allow the exact limit and reject the next" {
+    let limits = Limits { max_sessions: 2, max_subscriptions: 2, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    assert open(mut b, 1, 0)
+    assert open(mut b, 2, 0)
+    assert !open(mut b, 3, 0)
+    closed(mut b, 1, 0)
+    assert open(mut b, 3, 0)
+    assert !open(mut b, 4, 0)
+
+    let c = Broker.new(limits, test_seed())
+    open_connected(mut c, 1, "s1")
+    open_connected(mut c, 2, "s2")
+    assert sub_code(mut c, 1, 1, "f1") == 0
+    assert sub_code(mut c, 1, 2, "f2") == 0
+    assert c.sub_count == 2
+    assert sub_code(mut c, 2, 3, "f3") == 0x80
+    assert !is_closing(c, 2)
+    assert sub_code(mut c, 1, 4, "f1") == 0
+    assert c.sub_count == 2
+    receive(mut c, 1, unsubscribe_pkt(5, "f2"), 0)
+    let _ = drain_out(mut c, 1)
+    assert c.sub_count == 1
+    assert sub_code(mut c, 2, 6, "f3") == 0
+    assert c.sub_count == 2
+
+    // Mixed multi-filter SUBSCRIBE: each entry is judged independently, in order.
+    let sub = std.bytes.Bytes.new()
+    sub.push_byte(0x82)
+    push_remaining(mut sub, 17)
+    sub.push_u16_be(9)
+    let reqs: Vec<str> = ["f4", "f1", "f5"]
+    for i in 0..reqs.len() {
+        sub.push_u16_be(reqs[i].len().to_u16())
+        sub.push_str(reqs[i])
+        sub.push_byte(0)
+    }
+    receive(mut c, 1, sub.view_of(), 0)
+    let out = drain_out(mut c, 1)
+    assert out.view_of().eq(b"\x90\x05\x00\x09\x80\x00\x80")
+    assert !is_closing(c, 1)
+    assert c.sub_count == 2
+}
+
+test "retained caps count entries and total bytes; replacement frees old bytes" {
+    let limits = Limits { max_retained: 2, max_retained_bytes: 10, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_connected(mut b, 1, "p")
+    assert stored_bytes(b) == 1
+    receive(mut b, 1, publish_retain_pkt("t1", "1234", true), 0) // 2 + 4 = 6
+    assert b.ret_count == 1 && b.ret_bytes == 6 && stored_bytes(b) == 7
+    receive(mut b, 1, publish_retain_pkt("t2", "12", true), 0) // 2 + 2 = 4 -> total 10 exact
+    assert b.ret_count == 2 && b.ret_bytes == 10 && stored_bytes(b) == 11
+    receive(mut b, 1, publish_retain_pkt("t3", "x", true), 0) // count 3 > 2
+    assert b.ret_count == 2 && b.ret_bytes == 10 && stored_bytes(b) == 11
+    assert ret_find(b, "t3").is_none()
+    receive(mut b, 1, publish_retain_pkt("t2", "", true), 0)
+    assert b.ret_count == 1 && b.ret_bytes == 6 && stored_bytes(b) == 7
+    receive(mut b, 1, publish_retain_pkt("t3", "abcd", true), 0) // total 6 + 6 > 10
+    assert b.ret_count == 1 && b.ret_bytes == 6 && stored_bytes(b) == 7
+    assert ret_find(b, "t3").is_none()
+    receive(mut b, 1, publish_retain_pkt("t3", "ab", true), 0) // 2 + 2 = 4 -> total 10 exact
+    assert b.ret_count == 2 && b.ret_bytes == 10 && stored_bytes(b) == 11
+
+    receive(mut b, 1, publish_retain_pkt("t1", "12345", true), 0) // 10 - 6 + 7 = 11 > 10
+    let found = ret_find(b, "t1")
+    assert found is .Some(_)
+    let .Some(pair) = found else { return }
+    assert b.retained[pair.1].payload.view_of().eq(b"1234")
+    assert b.ret_count == 2 && b.ret_bytes == 10 && stored_bytes(b) == 11
+    receive(mut b, 1, publish_retain_pkt("t1", "123", true), 0) // 10 - 6 + 5 = 9 <= 10
+    let found2 = ret_find(b, "t1")
+    assert found2 is .Some(_)
+    let .Some(pair2) = found2 else { return }
+    assert b.retained[pair2.1].payload.view_of().eq(b"123")
+    assert b.ret_count == 2 && b.ret_bytes == 9 && stored_bytes(b) == 10
+    receive(mut b, 1, publish_retain_pkt("t1", "123456789", true), 0) // new bytes 11 > 10
+    let found3 = ret_find(b, "t1")
+    assert found3 is .Some(_)
+    let .Some(pair3) = found3 else { return }
+    assert b.retained[pair3.1].payload.view_of().eq(b"123")
+    assert b.ret_count == 2 && b.ret_bytes == 9 && stored_bytes(b) == 10
+}
+
+test "retained store respects stored bytes on new and replacement" {
+    let limits = Limits { max_stored_bytes: 10, max_retained: 100, max_retained_bytes: 1000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_connected(mut b, 1, "p")
+    assert stored_bytes(b) == 1
+    receive(mut b, 1, publish_retain_pkt("t", "abc", true), 0) // 1 + 1 + 3 = 5
+    assert b.ret_count == 1 && b.ret_bytes == 4 && stored_bytes(b) == 5
+    receive(mut b, 1, publish_retain_pkt("u", "12345", true), 0) // 5 + 1 + 5 = 11 > 10
+    assert b.ret_count == 1 && b.ret_bytes == 4 && stored_bytes(b) == 5
+    assert ret_find(b, "u").is_none()
+    receive(mut b, 1, publish_retain_pkt("t", "1234567", true), 0) // 1 + 1 + 7 = 9
+    assert b.ret_count == 1 && b.ret_bytes == 8 && stored_bytes(b) == 9
+    receive(mut b, 1, publish_retain_pkt("t", "12345678", true), 0) // 1 + 1 + 8 = 10 exact
+    assert b.ret_count == 1 && b.ret_bytes == 9 && stored_bytes(b) == 10
+    receive(mut b, 1, publish_retain_pkt("t", "123456789", true), 0) // 1 + 1 + 9 = 11 > 10
+    assert b.ret_count == 1 && b.ret_bytes == 9 && stored_bytes(b) == 10
+    let found = ret_find(b, "t")
+    assert found is .Some(_)
+    let .Some(pair) = found else { return }
+    assert b.retained[pair.1].payload.view_of().eq(b"12345678")
+    receive(mut b, 1, publish_retain_pkt("t", "", true), 0)
+    assert b.ret_count == 0 && b.ret_bytes == 0 && stored_bytes(b) == 1
+}
+
+test "subscription stored cap boundary and control replies exempt from stored cap" {
+    let limits = Limits { max_stored_bytes: 5, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_connected(mut b, 1, "c") // id 1; CONNACK control is allowed over cap
+    assert stored_bytes(b) == 1
+    receive(mut b, 1, subscribe_pkt(1, "abcd", 0), 0) // 1 + 4 = 5 exact; SUBACK adds 5
+    assert stored_bytes(b) == 10 && !is_closing(b, 1)
+    let suback = take_out(mut b, 1)
+    assert suback.len() == 5 && stored_bytes(b) == 10
+    wrote(mut b, 1, 5, 0)
+    assert stored_bytes(b) == 5
+    assert sub_code(mut b, 1, 2, "e") == 0x80 // 5 + 1 > 5
+    assert !is_closing(b, 1) && b.sub_count == 1 && stored_bytes(b) == 5
+    assert sub_code(mut b, 1, 3, "abcd") == 0 // duplicate keeps 5
+    assert stored_bytes(b) == 5 && b.sub_count == 1
+    receive(mut b, 1, unsubscribe_pkt(4, "abcd"), 0)
+    let _ = drain_out(mut b, 1)
+    assert b.sub_count == 0 && stored_bytes(b) == 1
+    assert sub_code(mut b, 1, 5, "e") == 0
+    assert stored_bytes(b) == 2 && b.sub_count == 1
+    // PINGRESP control is still queued and accounted, even past max_stored_bytes.
+    receive(mut b, 1, subscribe_pkt(6, "f", 0), 0) // 2 + 1 = 3; SUBACK 5
+    assert stored_bytes(b) == 8 && !is_closing(b, 1)
+    receive(mut b, 1, b"\xc0\x00", 0) // add PINGRESP 2 -> 10 while outbox holds 12
+    assert stored_bytes(b) == 10 && !is_closing(b, 1)
+    let out = take_out(mut b, 1)
+    assert out.len() == 7 && stored_bytes(b) == 10
+    wrote(mut b, 1, 7, 0)
+    assert stored_bytes(b) == 3
+}
+
+test "routed publish stored cap closes only the receiver; control and exact fits pass" {
+    let limits = Limits { max_stored_bytes: 12, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_connected(mut b, 1, "p")
+    open_connected(mut b, 2, "q")
+    open_connected(mut b, 3, "r")
+    receive(mut b, 2, subscribe_pkt(1, "t", 0), 0)
+    let _ = drain_out(mut b, 2)
+    receive(mut b, 3, subscribe_pkt(2, "u", 0), 0)
+    let _ = drain_out(mut b, 3)
+    assert stored_bytes(b) == 5 // p1 + q1 + "t"1 + r1 + "u"1
+
+    // Exact fit: 5 + frame(u, "ok"=7) = 12.
+    receive(mut b, 1, publish_pkt("u", "ok"), 0)
+    assert stored_bytes(b) == 12 && !is_closing(b, 3)
+    let got = drain_out(mut b, 3)
+    let want = publish_pkt("u", "ok")
+    assert got.view_of().eq(want.view_of())
+    assert stored_bytes(b) == 5
+
+    // +1 byte frame over cap closes only q and appends nothing to it.
+    receive(mut b, 1, publish_pkt("t", "12345"), 0)
+    assert is_closing(b, 2) && !is_closing(b, 1) && !is_closing(b, 3)
+    assert take_out(mut b, 2).is_empty()
+    assert stored_bytes(b) == 5
+    closed(mut b, 2, 0)
+    assert stored_bytes(b) == 3 // p1 + r1 + "u"1
+
+    // Another exact fit for r: 3 + frame(u, "okay"=9) = 12.
+    receive(mut b, 1, publish_pkt("u", "okay"), 0)
+    assert stored_bytes(b) == 12 && !is_closing(b, 3)
+    let got2 = drain_out(mut b, 3)
+    let want2 = publish_pkt("u", "okay")
+    assert got2.view_of().eq(want2.view_of())
+    assert stored_bytes(b) == 3
+
+    // Publisher self-subscription copy over cap closes the publisher and appends nothing.
+    open_connected(mut b, 4, "s")
+    receive(mut b, 4, subscribe_pkt(3, "s", 0), 0)
+    let _ = drain_out(mut b, 4)
+    assert stored_bytes(b) == 5
+    receive(mut b, 4, publish_pkt("s", "1234567"), 0) // frame 12 -> 5 + 12 > 12
+    assert is_closing(b, 4)
+    assert take_out(mut b, 4).is_empty()
+    assert stored_bytes(b) == 5
+    closed(mut b, 4, 0)
+    assert stored_bytes(b) == 3
+
+    // Control replies are bounded by max_outbox only, not max_stored_bytes.
+    assert sub_code(mut b, 1, 4, "123456789") == 0 // 3 + 9 = 12 exact
+    assert stored_bytes(b) == 12 && !is_closing(b, 1)
+    receive(mut b, 1, b"\xc0\x00", 0) // PINGRESP 2 pushes stored to 14 > 12
+    assert stored_bytes(b) == 14 && !is_closing(b, 1)
+    let ctrl = drain_out(mut b, 1)
+    assert ctrl.len() == 2 // PINGRESP 2 (SUBACK was drained by sub_code)
+    assert stored_bytes(b) == 12
+    receive(mut b, 1, unsubscribe_pkt(5, "123456789"), 0)
+    let _ = drain_out(mut b, 1)
+    assert stored_bytes(b) == 3
+}
+
+test "multi-filter subscribe replays retained only for accepted entries" {
+    let limits = Limits { max_subscriptions: 1, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_connected(mut b, 1, "pub")
+    receive(mut b, 1, publish_retain_pkt("a/keep", "v", true), 0)
+    receive(mut b, 1, publish_retain_pkt("b/drop", "w", true), 0)
+    assert b.ret_count == 2
+    open_connected(mut b, 2, "sub")
+
+    let sub = std.bytes.Bytes.new()
+    sub.push_byte(0x82)
+    push_remaining(mut sub, 20)
+    sub.push_u16_be(7)
+    sub.push_u16_be(6)
+    sub.push_str("a/keep")
+    sub.push_byte(0)
+    sub.push_u16_be(6)
+    sub.push_str("b/drop")
+    sub.push_byte(0)
+    receive(mut b, 2, sub.view_of(), 0)
+    let out = drain_out(mut b, 2)
+    let want = std.bytes.Bytes.new()
+    push_suback(mut want, 7, b"\x00\x80")
+    push_publish(mut want, "a/keep", b"v", true)
+    assert out.view_of().eq(want.view_of())
+    assert !is_closing(b, 2) && b.sub_count == 1
+
+    // Duplicate existing filter still returns 0x00 and replays retained.
+    receive(mut b, 2, subscribe_pkt(8, "a/keep", 0), 0)
+    let again = drain_out(mut b, 2)
+    let want_again = std.bytes.Bytes.new()
+    push_suback(mut want_again, 8, b"\x00")
+    push_publish(mut want_again, "a/keep", b"v", true)
+    assert again.view_of().eq(want_again.view_of())
+    assert b.sub_count == 1
+}
+
+test "exact filter retained replay is exempt from stored cap but still bounded by max_outbox" {
+    let limits = Limits { max_stored_bytes: 7, max_retained: 100, max_retained_bytes: 1000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_connected(mut b, 1, "p")
+    receive(mut b, 1, publish_retain_pkt("t", "abc", true), 0) // p 1 + retained 1+3 = 5
+    assert stored_bytes(b) == 5
+    open_connected(mut b, 2, "s") // + 1 = 6
+    assert stored_bytes(b) == 6
+    receive(mut b, 2, subscribe_pkt(1, "t", 0), 0) // filter 1 -> 7 exact max
+    assert !is_closing(b, 2) && b.sub_count == 1
+    // SUBACK 5 + retained PUBLISH 8 are queued/accounted; replay is not rejected by stored cap.
+    assert stored_bytes(b) == 20
+    let out = drain_out(mut b, 2)
+    let want = std.bytes.Bytes.new()
+    push_suback(mut want, 1, b"\x00")
+    push_publish(mut want, "t", b"abc", true)
+    assert out.view_of().eq(want.view_of())
+    assert stored_bytes(b) == 7 && !is_closing(b, 2)
+
+    // The same replay still closes when it exceeds max_outbox.
+    let olim = Limits { max_outbox: 10, ..Limits.standard() }
+    let c = Broker.new(olim, test_seed())
+    open_connected(mut c, 1, "p")
+    receive(mut c, 1, publish_retain_pkt("t", "abc", true), 0)
+    open_connected(mut c, 2, "s")
+    receive(mut c, 2, subscribe_pkt(2, "t", 0), 0)
+    assert is_closing(c, 2)
+    let out2 = take_out(mut c, 2)
+    assert out2.len() == 13 // SUBACK 5 + retained PUBLISH 8 appended before max_outbox closes
 }

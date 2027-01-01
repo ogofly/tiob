@@ -19,10 +19,11 @@ pub struct SubReq {
 
 /// A control packet received from a client.
 pub enum Packet {
-    Connect { client_id: str, clean: bool, will: Option<Will> }
+    Connect { client_id: str, clean: bool, will: Option<Will>, keepalive: u16 }
     Publish { topic: str, payload: Vec<u8>, qos: u8, retain: bool, pkid: u16 }
     Subscribe { pkid: u16, filters: Vec<SubReq> }
     Unsubscribe { pkid: u16, filters: Vec<str> }
+    Puback { pkid: u16 }
     Pingreq
     Disconnect
 }
@@ -46,7 +47,8 @@ pub enum Frame {
 }
 
 /// Reads the fixed header and remaining-length varint without consuming anything.
-pub fn peek_frame(bytes: [u8]) -> Frame {
+/// A remaining length above `max_packet` is `Bad`.
+pub fn peek_frame(bytes: [u8], max_packet: u64) -> Frame {
     if bytes.len() < 2 {
         return .NeedMore
     }
@@ -60,7 +62,7 @@ pub fn peek_frame(bytes: [u8]) -> Frame {
         let b = bytes[1 + i]
         value += (b & 127).to_u64() * mult
         if (b & 128) == 0 {
-            if value > MAX_PACKET {
+            if value > max_packet {
                 break .Bad
             }
             let total = 2 + i + value
@@ -140,6 +142,15 @@ pub fn parse_packet(kind: u8, body: [u8]) -> Packet fails { ParseError } {
         parse_subscribe(flags, body)?
     } else if typ == 10 {
         parse_unsubscribe(flags, body)?
+    } else if typ == 4 {
+        if flags != 0 {
+            fail ParseError.Malformed
+        }
+        let pkid = read_u16(body, 0)?
+        if body.len() != 2 || pkid == 0 {
+            fail ParseError.Malformed
+        }
+        Packet.Puback { pkid: pkid }
     } else if typ == 12 {
         if flags != 0 || !body.is_empty() {
             fail ParseError.Malformed
@@ -153,6 +164,15 @@ pub fn parse_packet(kind: u8, body: [u8]) -> Packet fails { ParseError } {
     } else {
         fail ParseError.Malformed
     }
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+    }
+    false
 }
 
 priv fn read_byte(body: [u8], at: u64) -> u8 fails { ParseError } {
@@ -169,6 +189,41 @@ priv fn read_u16(body: [u8], at: u64) -> u16 fails { ParseError } {
     (body[at].to_u16() << 8) | body[at + 1].to_u16()
 }
 
+/// MQTT UTF-8 strings forbid U+0000, and Mosquitto also closes on the control
+/// characters and noncharacters that the spec says a receiver MAY reject.
+priv fn valid_mqtt_str(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        let cp: u64 = 0
+        let step: u64 = 1
+        if b < 0x80 {
+            cp = b.to_u64()
+            step = 1
+        } else if (b & 0xE0) == 0xC0 {
+            cp = ((b & 0x1F).to_u64() << 6) | (s.byte(i + 1) & 0x3F).to_u64()
+            step = 2
+        } else if (b & 0xF0) == 0xE0 {
+            cp = ((b & 0x0F).to_u64() << 12)
+                | ((s.byte(i + 1) & 0x3F).to_u64() << 6)
+                | (s.byte(i + 2) & 0x3F).to_u64()
+            step = 3
+        } else {
+            cp = ((b & 0x07).to_u64() << 18)
+                | ((s.byte(i + 1) & 0x3F).to_u64() << 12)
+                | ((s.byte(i + 2) & 0x3F).to_u64() << 6)
+                | (s.byte(i + 3) & 0x3F).to_u64()
+            step = 4
+        }
+        if cp == 0 || (cp >= 1 && cp <= 0x1F) || (cp >= 0x7F && cp <= 0x9F) || (cp >= 0xFDD0 && cp <= 0xFDEF) || (cp & 0xFFFF) == 0xFFFE || (cp & 0xFFFF) == 0xFFFF {
+            return false
+        }
+        i += step
+    }
+    true
+}
+
 /// A length-prefixed UTF-8 string; the result owns its bytes.
 priv fn read_str(body: [u8], at: u64) -> (str, u64) fails { ParseError } {
     let n = read_u16(body, at)?
@@ -181,6 +236,9 @@ priv fn read_str(body: [u8], at: u64) -> (str, u64) fails { ParseError } {
         std.text.from_utf8_slice(body[start..end])?
     } catch {
         std.Malformed { .. } => fail ParseError.Malformed
+    }
+    if !valid_mqtt_str(s) {
+        fail ParseError.Malformed
     }
     (s, end)
 }
@@ -203,7 +261,14 @@ priv fn parse_connect(flags: u8, body: [u8]) -> Packet fails { ParseError } {
     let (proto, at) = read_str(body, 0)?
     let level = read_byte(body, at)?
     at += 1
-    if proto != "MQTT" || level != 4 {
+    if proto != "MQTT" {
+        // MQTT 3.1 (MQIsdp/3) is unsupported: answer CONNACK 0x01 like other bad versions.
+        if proto == "MQIsdp" && level == 3 {
+            fail ParseError.UnsupportedProtocol
+        }
+        fail ParseError.Malformed
+    }
+    if level != 4 {
         fail ParseError.UnsupportedProtocol
     }
     let cflags = read_byte(body, at)?
@@ -226,9 +291,13 @@ priv fn parse_connect(flags: u8, body: [u8]) -> Packet fails { ParseError } {
     if password_flag && !username_flag {
         fail ParseError.Malformed
     }
-    at += 2 // keepalive: parsed, not enforced in the MVP
+    let keepalive = read_u16(body, at)?
+    at += 2
     let (client_id, next) = read_str(body, at)?
     at = next
+    if has_nul(client_id) {
+        fail ParseError.Malformed
+    }
     let will: Option<Will> = if will_flag {
         let (wtopic, w1) = read_str(body, at)?
         if !valid_topic(wtopic) {
@@ -241,7 +310,10 @@ priv fn parse_connect(flags: u8, body: [u8]) -> Packet fails { ParseError } {
         .None
     }
     if username_flag {
-        let (_, u1) = read_str(body, at)?
+        let (username, u1) = read_str(body, at)?
+        if has_nul(username) {
+            fail ParseError.Malformed
+        }
         at = u1
     }
     if password_flag {
@@ -251,7 +323,7 @@ priv fn parse_connect(flags: u8, body: [u8]) -> Packet fails { ParseError } {
     if at != body.len() {
         fail ParseError.Malformed
     }
-    Packet.Connect { client_id: client_id, clean: clean, will: will }
+    Packet.Connect { client_id: client_id, clean: clean, will: will, keepalive: keepalive }
 }
 
 priv fn parse_publish(flags: u8, body: [u8]) -> Packet fails { ParseError } {
@@ -325,6 +397,9 @@ priv fn parse_unsubscribe(flags: u8, body: [u8]) -> Packet fails { ParseError } 
     while at < body.len() {
         let (filter, next) = read_str(body, at)?
         at = next
+        if !valid_filter(filter) {
+            fail ParseError.Malformed
+        }
         filters.push(filter)
     }
     if filters.is_empty() {
@@ -354,9 +429,9 @@ test "remaining length varint encodes and frames" {
     let want = b"\x00\x7f\x80\x01\x80\x80\x01\xff\xff\xff\x7f"
     assert out.view_of().eq(want)
 
-    assert peek_frame(b"") is .NeedMore
-    assert peek_frame(b"\x30") is .NeedMore
-    assert peek_frame(b"\x30\x05abc") is .NeedMore
+    assert peek_frame(b"", MAX_PACKET) is .NeedMore
+    assert peek_frame(b"\x30", MAX_PACKET) is .NeedMore
+    assert peek_frame(b"\x30\x05abc", MAX_PACKET) is .NeedMore
     let buf = std.bytes.Bytes.with_capacity(303)
     for _ in 0..303 {
         buf.push_byte(0)
@@ -364,33 +439,38 @@ test "remaining length varint encodes and frames" {
     buf.set(0, 0x30)
     buf.set(1, 0xac)
     buf.set(2, 0x02)
-    let f = peek_frame(buf.view_of())
+    let f = peek_frame(buf.view_of(), MAX_PACKET)
     assert f is .Ready { kind: 48, total: 303, body_at: 3 }
     let big = b"\x30\xff\xff\xff\xff\x01"
-    assert peek_frame(big) is .Bad
+    assert peek_frame(big, MAX_PACKET) is .Bad
     let huge_header = b"\x30\x81\x80\x40"
-    assert peek_frame(huge_header) is .Bad
+    assert peek_frame(huge_header, MAX_PACKET) is .Bad
 }
 
 test "CONNECT parses client id, clean session and will" {
     let body = b"\x00\x04MQTT\x04\x02\x00\x3c\x00\x02c1"
     let p = parse_packet(0x10, body)?
     assert match p {
-        .Connect { client_id, clean, will } => client_id == "c1" && clean && will.is_none(),
+        .Connect { keepalive, .. } => keepalive == 60,
+        _ => false,
+    }
+    let p0 = parse_packet(0x10, body)?
+    assert match p0 {
+        .Connect { client_id, clean, will, .. } => client_id == "c1" && clean && will.is_none(),
         _ => false,
     }
     // Empty client id, clean session off.
     let empty = b"\x00\x04MQTT\x04\x00\x00\x3c\x00\x00"
     let p2 = parse_packet(0x10, empty)?
     assert match p2 {
-        .Connect { client_id, clean, will } => client_id.is_empty() && !clean && will.is_none(),
+        .Connect { client_id, clean, will, .. } => client_id.is_empty() && !clean && will.is_none(),
         _ => false,
     }
     // Will flag + will qos 1 + will retain, plus username.
     let will_body = b"\x00\x04MQTT\x04\xac\x00\x0a\x00\x02c2\x00\x03w/t\x00\x03bye\x00\x01u"
     let p3 = parse_packet(0x10, will_body)?
     assert match p3 {
-        .Connect { client_id, clean, will } => match will {
+        .Connect { client_id, clean, will, .. } => match will {
             .Some(w) => client_id == "c2" && !clean && w.topic == "w/t" && w.payload.len() == 3 && w.retain,
             .None => false,
         },
@@ -412,6 +492,11 @@ test "CONNECT rejects bad protocol and flags" {
     let bad_will_topic = b"\x00\x04MQTT\x04\x06\x00\x3c\x00\x02c1\x00\x03a/#\x00\x00"
     assert parse_code(0x10, bad_will_topic) == 1
     assert parse_code(0x10, b"\x00\x04MQTT\x04\x02") == 1
+    // NUL is forbidden in MQTT UTF-8 strings (client id and user name).
+    let nul_id = b"\x00\x04MQTT\x04\x02\x00\x3c\x00\x03a\x00b"
+    assert parse_code(0x10, nul_id) == 1
+    let nul_user = b"\x00\x04MQTT\x04\x82\x00\x3c\x00\x02c1\x00\x03a\x00b"
+    assert parse_code(0x10, nul_user) == 1
 }
 
 test "PUBLISH parses qos, retain, packet id and payload" {
@@ -465,8 +550,19 @@ test "SUBSCRIBE, UNSUBSCRIBE, PINGREQ and DISCONNECT parse" {
     assert parse_code(0xC0, b"\x00") == 1
     assert parse_packet(0xE0, b"")? is .Disconnect
     assert parse_code(0xE0, b"\x00") == 1
-    assert parse_code(0x40, b"\x00\x01") == 1 // client PUBACK is unexpected
+    // A valid client PUBACK is accepted (and ignored by the broker); malformed ones close.
+    assert parse_code(0x40, b"\x00\x01") == 0
+    assert parse_code(0x41, b"\x00\x01") == 1
+    assert parse_code(0x40, b"\x00\x00") == 1
+    assert parse_code(0x40, b"\x00") == 1
+    assert parse_code(0x40, b"\x00\x01\x00") == 1
     assert parse_code(0xF0, b"") == 1
+
+    assert parse_code(0xA2, b"\x00\x06\x00\x05a/#/b") == 1
+    assert parse_code(0xA2, b"\x00\x06\x00\x01a+") == 1
+    assert parse_code(0xA2, b"\x00\x06\x00\x00") == 1
+    assert parse_code(0xA2, b"\x00\x06\x00\x03a\x00b") == 1
+    assert parse_code(0xA2, b"\x00\x06\x00\x01") == 1
 }
 
 test "server packets encode" {
@@ -491,4 +587,76 @@ test "server packets encode" {
     out.clear()
     push_pingresp(mut out)
     assert out.view_of().eq(b"\xd0\x00")
+}
+
+
+test "CONNECT protocol name/level and flag validation" {
+    // Wrong protocol name closes silently; only MQTT 3.1 (MQIsdp/3) gets the 0x01 CONNACK.
+    assert parse_code(0x10, b"\x00\x03FOO\x04\x02\x00\x3c\x00\x02c1") == 1
+    assert parse_code(0x10, b"\x00\x00\x04\x02\x00\x3c\x00\x02c1") == 1
+    assert parse_code(0x10, b"\x00\x04MQTT\x00\x02\x00\x3c\x00\x02c1") == 2
+    assert parse_code(0x10, b"\x00\x04MQTT\x03\x02\x00\x3c\x00\x02c1") == 2
+    assert parse_code(0x10, b"\x00\x04MQTT\x06\x02\x00\x3c\x00\x02c1") == 2
+    // Username/password flags and will combinations.
+    assert parse_code(0x10, b"\x00\x04MQTT\x04\x82\x00\x3c\x00\x02c1") == 1
+    assert parse_code(0x10, b"\x00\x04MQTT\x04\xc2\x00\x3c\x00\x02c1\x00\x01u") == 1
+    assert parse_code(0x10, b"\x00\x04MQTT\x04\x22\x00\x3c\x00\x02c1") == 1
+    assert parse_code(0x10, b"\x00\x04MQTT\x04\x0a\x00\x3c\x00\x02c1") == 1
+    assert parse_code(0x10, b"\x00\x04MQTT\x04\x06\x00\x3c\x00\x02c1\x00\x00\x00\x00") == 1
+    assert parse_code(0x10, b"\x00\x04MQTT\x04\x06\x00\x3c\x00\x02c1\x00\x03a/#\x00\x00") == 1
+    // Valid username/password and empty binary will payload are accepted.
+    assert parse_code(0x10, b"\x00\x04MQTT\x04\xc2\x00\x3c\x00\x02c1\x00\x01u\x00\x01p") == 0
+    assert parse_code(0x10, b"\x00\x04MQTT\x04\x26\x00\x3c\x00\x02c1\x00\x01t\x00\x00") == 0
+}
+
+test "UTF-8 strings reject NUL, controls and noncharacters like Mosquitto" {
+    let nul_id = b"\x00\x04MQTT\x04\x02\x00\x3c\x00\x03a\x00b"
+    assert parse_code(0x10, nul_id) == 1
+    let ctrl_id = b"\x00\x04MQTT\x04\x02\x00\x3c\x00\x03a\x01b"
+    assert parse_code(0x10, ctrl_id) == 1
+    let del_id = b"\x00\x04MQTT\x04\x02\x00\x3c\x00\x03a\x7fb"
+    assert parse_code(0x10, del_id) == 1
+    let c1_id = b"\x00\x04MQTT\x04\x02\x00\x3c\x00\x04a\xc2\x80b"
+    assert parse_code(0x10, c1_id) == 1
+    let nonchar_id = b"\x00\x04MQTT\x04\x02\x00\x3c\x00\x04a\xef\xbf\xbeb"
+    assert parse_code(0x10, nonchar_id) == 1
+    let fdd0_id = b"\x00\x04MQTT\x04\x02\x00\x3c\x00\x04a\xef\xb7\x90b"
+    assert parse_code(0x10, fdd0_id) == 1
+    // BOM and non-breaking space are ordinary characters.
+    assert parse_code(0x10, b"\x00\x04MQTT\x04\x02\x00\x3c\x00\x04a\xef\xbb\xbf") == 0
+    assert parse_code(0x10, b"\x00\x04MQTT\x04\x02\x00\x3c\x00\x04a\xc2\xa0b") == 0
+    // Overlong and surrogate encodings are ill-formed UTF-8.
+    assert parse_code(0x10, b"\x00\x04MQTT\x04\x02\x00\x3c\x00\x03a\xc0\xaf") == 1
+    assert parse_code(0x10, b"\x00\x04MQTT\x04\x02\x00\x3c\x00\x04a\xed\xa0\x80") == 1
+
+    // Topic, filter and will topic use the same rules.
+    assert parse_code(0x30, b"\x00\x03a\x01b") == 1
+    assert parse_code(0x82, b"\x00\x01\x00\x03a\x01b\x00") == 1
+    assert parse_code(0xA2, b"\x00\x01\x00\x03a\x01b") == 1
+    let will_ctrl = b"\x00\x04MQTT\x04\x06\x00\x3c\x00\x02c1\x00\x03a\x01b\x00\x00"
+    assert parse_code(0x10, will_ctrl) == 1
+}
+
+test "peek_frame checks max packet and varint boundaries" {
+    // 127, 128 and multi-byte boundaries around max_packet.
+    assert peek_frame(b"\x30\x7f", MAX_PACKET) is .NeedMore
+    assert peek_frame(b"\x30\x80\x01", MAX_PACKET) is .NeedMore
+    assert peek_frame(b"\x30\x80\x80\x80\x80", MAX_PACKET) is .Bad
+    assert peek_frame(b"\x30\x80\x80\x80\x00", MAX_PACKET) is .Ready { kind: 48, total: 5, body_at: 5 }
+    let over = b"\x30\x81\x80\x40" // 1048577 > MAX_PACKET
+    assert peek_frame(over, MAX_PACKET) is .Bad
+    let ex = b"\x30\x80\x80\x40" // 1048576 == MAX_PACKET
+    assert peek_frame(ex, MAX_PACKET) is .NeedMore
+    assert peek_frame(ex, 1048575) is .Bad
+}
+
+test "PUBACK parses only canonical two-byte bodies" {
+    assert match parse_packet(0x40, b"\x12\x34")? {
+        .Puback { pkid } => pkid == 4660,
+        _ => false,
+    }
+    assert parse_code(0x42, b"\x00\x01") == 1
+    assert parse_code(0x40, b"") == 1
+    assert parse_code(0x40, b"\x00") == 1
+    assert parse_code(0x40, b"\x00\x01\x02") == 1
 }

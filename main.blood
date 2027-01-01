@@ -1,5 +1,10 @@
-/// Entry point: reads `PORT` (default 1883) and serves MQTT on 127.0.0.1.
+/// Entry point: reads `PORT` (default 1883) and limit overrides, then serves MQTT on 127.0.0.1.
 namespace tio
+
+priv struct BadEnv {
+    name: str
+    value: str
+}
 
 /// The port from `PORT`, else 1883; `0` when it is not a port.
 pub fn port() -> u64 needs { std.sys.Env } {
@@ -8,16 +13,77 @@ pub fn port() -> u64 needs { std.sys.Env } {
     if n > 65535 { 0 } else { n }
 }
 
+priv fn parse_positive(text: str, name: str) -> u64 fails { BadEnv } {
+    if text.is_empty() {
+        fail BadEnv { name: name.clone(), value: text.clone() }
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            fail BadEnv { name: name.clone(), value: text.clone() }
+        }
+    }
+    let n = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail BadEnv { name: name.clone(), value: text.clone() },
+        std.Overflow {} => fail BadEnv { name: name.clone(), value: text.clone() },
+    }
+    if n == 0 {
+        fail BadEnv { name: name.clone(), value: text.clone() }
+    }
+    n
+}
+
+priv fn env_positive(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { BadEnv } {
+    match std.sys.Env.var(name) {
+        .None => fallback,
+        .Some(text) => parse_positive(text, name)?,
+    }
+}
+
+/// Builds limits from `TIO_MAX_*` environment overrides; invalid values fail with the variable name.
+pub fn limits_from_env() -> Limits needs { std.sys.Env } fails { BadEnv } {
+    let base = Limits.standard()
+    let max_packet = env_positive("TIO_MAX_PACKET", base.max_packet)?
+    let max_outbox = env_positive("TIO_MAX_OUTBOX", base.max_outbox)?
+    let inbox_default = if max_packet > std.u64.MAX - 4104 { std.u64.MAX } else { max_packet + 4104 }
+    let max_inbox = env_positive("TIO_MAX_INBOX", inbox_default)?
+    let max_sessions = env_positive("TIO_MAX_SESSIONS", base.max_sessions)?
+    let max_subscriptions = env_positive("TIO_MAX_SUBSCRIPTIONS", base.max_subscriptions)?
+    let max_retained = env_positive("TIO_MAX_RETAINED", base.max_retained)?
+    let max_retained_bytes = env_positive("TIO_MAX_RETAINED_BYTES", base.max_retained_bytes)?
+    let max_stored_bytes = env_positive("TIO_MAX_STORED_BYTES", base.max_stored_bytes)?
+    Limits {
+        max_packet: max_packet,
+        max_outbox: max_outbox,
+        max_inbox: max_inbox,
+        max_sessions: max_sessions,
+        max_subscriptions: max_subscriptions,
+        max_retained: max_retained,
+        max_retained_bytes: max_retained_bytes,
+        max_stored_bytes: max_stored_bytes,
+    }
+}
+
 /// Serves MQTT on 127.0.0.1:$PORT; exits `1` when it stops.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let p = port()
     if p == 0 {
         std.sys.Stdio.eprintln("tio: PORT must be 1 to 65535")
         1
     } else {
+        let parsed = try { limits_from_env()? }
+        let limits: Limits = match parsed {
+            .Ok(value) => value,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("tio: invalid ${err.name}: ${err.value}")
+                return 1
+            },
+        }
         std.sys.Stdio.eprintln("tio: mqtt listening on 127.0.0.1:${p}")
         try {
-            serve(p.to_u16())?
+            serve(p.to_u16(), limits)?
         } catch {
             _ => std.sys.Stdio.eprintln("tio: server stopped with an I/O error")
         }

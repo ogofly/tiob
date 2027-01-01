@@ -7,3 +7,5 @@
 *.o
 *.obj
 /tio
+__pycache__/
+*.pyc

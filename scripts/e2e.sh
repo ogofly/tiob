@@ -130,5 +130,223 @@ pub -t '$SYS/probe' -m s
 wait $SUB
 check "$(msg "$TMP/sub8.out")" '$SYS/probe s' "explicit dollar subscription matches"
 
+
+# 11. keepalive 1.5x timeout: raw victim (keepalive=1 + will) is closed and its will arrives within 2s
+python3 - "$H" "$P" <<'PY'
+import socket, sys, time
+host, port = sys.argv[1], int(sys.argv[2])
+def field(b): return len(b).to_bytes(2, "big") + b
+def pkt(k, b):
+    out = b""
+    n = len(b)
+    while True:
+        x = n % 128; n //= 128
+        out += bytes([x | 128]) if n else bytes([x])
+        if not n: break
+    return bytes([k]) + out + b
+def connect(cid, ka, flags=0x02, will=None):
+    body = field(b"MQTT") + bytes([4, flags]) + ka.to_bytes(2, "big") + field(cid)
+    if will is not None:
+        body += field(will[0]) + field(will[1])
+    return pkt(0x10, body)
+def recv_pkt(s, timeout=2.0):
+    s.settimeout(timeout)
+    h = s.recv(1)
+    if not h:
+        return None
+    rem = 0; mult = 1; rl = b""
+    while True:
+        b = s.recv(1)[0]
+        rl += bytes([b])
+        rem += (b & 127) * mult
+        if not (b & 128): break
+        mult *= 128
+    body = b""
+    while len(body) < rem:
+        chunk = s.recv(rem - len(body))
+        if not chunk: raise EOFError
+        body += chunk
+    return bytes([h[0]]) + rl + body
+watch = socket.create_connection((host, port), timeout=2)
+watch.sendall(connect(b"ka-watch", 0))
+assert recv_pkt(watch) == b"\x20\x02\x00\x00"
+watch.sendall(pkt(0x82, b"\x00\x01" + field(b"ka/#") + b"\x00"))
+assert recv_pkt(watch) == b"\x90\x03\x00\x01\x00"
+victim = socket.create_connection((host, port), timeout=2)
+t0 = time.monotonic()
+victim.sendall(connect(b"ka-victim", 1, flags=0x06, will=(b"ka/will", b"gone")))
+assert recv_pkt(victim) == b"\x20\x02\x00\x00"
+msg = recv_pkt(watch, timeout=2.0)
+elapsed = time.monotonic() - t0
+if msg is None or elapsed > 2.0:
+    print(f"FAIL: keepalive timeout will (elapsed={elapsed:.3f}s, msg={msg!r})"); raise SystemExit(1)
+if b"ka/will" not in msg or b"gone" not in msg:
+    print(f"FAIL: keepalive timeout will payload: {msg!r}"); raise SystemExit(1)
+victim.settimeout(1.0)
+try:
+    closed = victim.recv(1) == b""
+except (ConnectionResetError, OSError):
+    closed = True
+if not closed:
+    print("FAIL: keepalive timeout did not close victim"); raise SystemExit(1)
+print("ok: keepalive 1.5x fires will and closes victim")
+watch.close(); victim.close()
+PY
+[ $? -eq 0 ] || fail=1
+
+# 12. keepalive=0 never times out
+python3 - "$H" "$P" <<'PY'
+import socket, sys, time
+host, port = sys.argv[1], int(sys.argv[2])
+def field(b): return len(b).to_bytes(2, "big") + b
+def pkt(k, b):
+    out = b""
+    n = len(b)
+    while True:
+        x = n % 128; n //= 128
+        out += bytes([x | 128]) if n else bytes([x])
+        if not n: break
+    return bytes([k]) + out + b
+def recv_pkt(s, timeout=2.0):
+    s.settimeout(timeout)
+    h = s.recv(1)
+    if not h: return None
+    rem = 0; mult = 1; rl = b""
+    while True:
+        b = s.recv(1)[0]; rl += bytes([b]); rem += (b & 127) * mult
+        if not (b & 128): break
+        mult *= 128
+    body = b""
+    while len(body) < rem:
+        chunk = s.recv(rem - len(body))
+        if not chunk: raise EOFError
+        body += chunk
+    return bytes([h[0]]) + rl + body
+s = socket.create_connection((host, port), timeout=2)
+s.sendall(pkt(0x10, field(b"MQTT") + bytes([4, 0x02]) + (0).to_bytes(2, "big") + field(b"ka-zero")))
+assert recv_pkt(s) == b"\x20\x02\x00\x00"
+time.sleep(1.8)
+s.sendall(b"\xc0\x00")
+if recv_pkt(s) != b"\xd0\x00":
+    print("FAIL: keepalive=0 client timed out"); raise SystemExit(1)
+s.sendall(b"\xe0\x00"); s.close()
+print("ok: keepalive=0 never times out")
+PY
+[ $? -eq 0 ] || fail=1
+
+# 13. oversized remaining length (> 1 MiB) closes the connection without waiting for the body
+python3 - "$H" "$P" <<'PY'
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+def field(b): return len(b).to_bytes(2, "big") + b
+s = socket.create_connection((host, port), timeout=2)
+body = field(b"MQTT") + bytes([4, 0x02]) + (60).to_bytes(2, "big") + field(b"big")
+s.sendall(bytes([0x10, len(body)]) + body)
+assert s.recv(4) == b"\x20\x02\x00\x00"
+s.sendall(b"\x30\x81\x80\x40")  # remaining length 1048577 > MAX_PACKET
+s.settimeout(1.0)
+try:
+    eof = s.recv(1) == b""
+except (ConnectionResetError, OSError):
+    eof = True
+if not eof:
+    print("FAIL: oversized packet did not close connection"); raise SystemExit(1)
+s.close()
+print("ok: oversized remaining length closes connection")
+PY
+[ $? -eq 0 ] || fail=1
+
+# 14. fragmented connect/subscribe/publish + large payload reassembly over raw TCP
+python3 - "$H" "$P" <<'PY'
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+def field(b): return len(b).to_bytes(2, "big") + b
+def pkt(k, b):
+    out = b""; n = len(b)
+    while True:
+        x = n % 128; n //= 128
+        out += bytes([x | 128]) if n else bytes([x])
+        if not n: break
+    return bytes([k]) + out + b
+def recv_pkt(s, timeout=3.0):
+    s.settimeout(timeout)
+    h = s.recv(1)
+    if not h: raise EOFError("closed")
+    rem = 0; mult = 1
+    while True:
+        b = s.recv(1)[0]; rem += (b & 127) * mult
+        if not (b & 128): break
+        mult *= 128
+    body = b""
+    while len(body) < rem:
+        chunk = s.recv(rem - len(body))
+        if not chunk: raise EOFError("short")
+        body += chunk
+    return h[0], body
+def send_slow(s, data, step):
+    for i in range(0, len(data), step):
+        s.sendall(data[i:i+step])
+def connect(cid):
+    return pkt(0x10, field(b"MQTT") + bytes([4, 0x02]) + (60).to_bytes(2, "big") + field(cid))
+sub = socket.create_connection((host, port), timeout=3)
+send_slow(sub, connect(b"frag-sub"), 3)
+assert recv_pkt(sub) == (0x20, b"\x00\x00")
+sub.sendall(pkt(0x82, b"\x00\x01" + field(b"frag/#") + b"\x00"))
+assert recv_pkt(sub) == (0x90, b"\x00\x01\x00")
+pub = socket.create_connection((host, port), timeout=3)
+send_slow(pub, connect(b"frag-pub"), 5)
+assert recv_pkt(pub) == (0x20, b"\x00\x00")
+payload = bytes([(i * 7) % 256 for i in range(6000)])
+publish = pkt(0x30, field(b"frag/x") + payload)
+send_slow(pub, publish, 137)
+kind, body = recv_pkt(sub, timeout=3.0)
+if kind != 0x30 or body[2:] != b"frag/x" + payload:
+    print("FAIL: fragmented large publish mismatch", kind, len(body)); raise SystemExit(1)
+sub.sendall(b"\xe0\x00"); pub.sendall(b"\xe0\x00")
+sub.close(); pub.close()
+print("ok: fragmented connect and large publish reassembly")
+PY
+[ $? -eq 0 ] || fail=1
+
+# 15. malformed UTF-8/control topic, invalid filter, and inbound QoS2 close the connection
+python3 - "$H" "$P" <<'PY'
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+def field(b): return len(b).to_bytes(2, "big") + b
+def pkt(k, b):
+    out = b""; n = len(b)
+    while True:
+        x = n % 128; n //= 128
+        out += bytes([x | 128]) if n else bytes([x])
+        if not n: break
+    return bytes([k]) + out + b
+def connect(cid):
+    return pkt(0x10, field(b"MQTT") + bytes([4, 0x02]) + (60).to_bytes(2, "big") + field(cid))
+def expect_closed(s, what):
+    s.settimeout(1.0)
+    try:
+        data = s.recv(1)
+    except (ConnectionResetError, OSError):
+        return
+    if data != b"":
+        print(f"FAIL: {what} did not close (got {data!r})"); raise SystemExit(1)
+def fresh(cid):
+    s = socket.create_connection((host, port), timeout=2)
+    s.sendall(connect(cid)); assert s.recv(4) == b"\x20\x02\x00\x00"
+    return s
+s = fresh(b"bad-topic")
+s.sendall(pkt(0x30, field(b"a\x01b") + b"x"))
+expect_closed(s, "control char topic")
+s = fresh(b"bad-filter")
+s.sendall(pkt(0x82, b"\x00\x01" + field(b"a/#/b") + b"\x00"))
+expect_closed(s, "invalid filter")
+s = fresh(b"qos2-in")
+s.sendall(pkt(0x34, field(b"q2") + b"\x00\x01" + b"x"))
+expect_closed(s, "inbound qos2 publish")
+print("ok: malformed UTF-8/filter and inbound QoS2 close connection")
+PY
+[ $? -eq 0 ] || fail=1
+
+
 echo "fail=$fail"
 exit $fail
