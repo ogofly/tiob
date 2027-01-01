@@ -1,81 +1,6 @@
-/// Entry point: reads `PORT` (default 1883) and limit overrides, then serves MQTT on 127.0.0.1.
+/// Entry point: loads defaults, optional `TIO_CONFIG` file and non-empty environment overrides,
+/// then serves MQTT on the resolved listen address.
 namespace tio
-
-priv struct BadEnv {
-    name: str
-    value: str
-}
-
-/// The port from `PORT`, else 1883; `0` when it is not a port.
-pub fn port() -> u64 needs { std.sys.Env } {
-    let text = std.sys.Env.var("PORT") ?? "1883"
-    let n = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
-    if n > 65535 { 0 } else { n }
-}
-
-priv fn parse_positive(text: str, name: str) -> u64 fails { BadEnv } {
-    if text.is_empty() {
-        fail BadEnv { name: name.clone(), value: text.clone() }
-    }
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        if b < '0' || b > '9' {
-            fail BadEnv { name: name.clone(), value: text.clone() }
-        }
-    }
-    let n = try {
-        std.num.parse_u64(text)?
-    } catch {
-        std.Malformed { .. } => fail BadEnv { name: name.clone(), value: text.clone() },
-        std.Overflow {} => fail BadEnv { name: name.clone(), value: text.clone() },
-    }
-    if n == 0 {
-        fail BadEnv { name: name.clone(), value: text.clone() }
-    }
-    n
-}
-
-priv fn env_positive(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { BadEnv } {
-    match std.sys.Env.var(name) {
-        .None => fallback,
-        .Some(text) => parse_positive(text, name)?,
-    }
-}
-
-/// Builds limits from `TIO_MAX_*` environment overrides; invalid values fail with the variable name.
-pub fn limits_from_env() -> Limits needs { std.sys.Env } fails { BadEnv } {
-    let base = Limits.standard()
-    let max_packet = env_positive("TIO_MAX_PACKET", base.max_packet)?
-    let max_outbox = env_positive("TIO_MAX_OUTBOX", base.max_outbox)?
-    let inbox_default = if max_packet > std.u64.MAX - 4104 { std.u64.MAX } else { max_packet + 4104 }
-    let max_inbox = env_positive("TIO_MAX_INBOX", inbox_default)?
-    let max_sessions = env_positive("TIO_MAX_SESSIONS", base.max_sessions)?
-    let max_subscriptions = env_positive("TIO_MAX_SUBSCRIPTIONS", base.max_subscriptions)?
-    let max_retained = env_positive("TIO_MAX_RETAINED", base.max_retained)?
-    let max_retained_bytes = env_positive("TIO_MAX_RETAINED_BYTES", base.max_retained_bytes)?
-    let max_stored_bytes = env_positive("TIO_MAX_STORED_BYTES", base.max_stored_bytes)?
-    let max_inflight = env_positive("TIO_MAX_INFLIGHT", base.max_inflight)?
-    let retry_ms = env_positive("TIO_RETRY_MS", base.retry_ms)?
-    let max_queued_bytes = env_positive("TIO_MAX_QUEUED_BYTES", base.max_queued_bytes)?
-    let session_expiry_ms = env_positive("TIO_SESSION_EXPIRY_MS", base.session_expiry_ms)?
-    let max_offline_sessions = env_positive("TIO_MAX_OFFLINE_SESSIONS", base.max_offline_sessions)?
-    Limits {
-        max_packet: max_packet,
-        max_outbox: max_outbox,
-        max_inbox: max_inbox,
-        max_sessions: max_sessions,
-        max_subscriptions: max_subscriptions,
-        max_retained: max_retained,
-        max_retained_bytes: max_retained_bytes,
-        max_stored_bytes: max_stored_bytes,
-        max_inflight: max_inflight,
-        retry_ms: retry_ms,
-        max_queued_bytes: max_queued_bytes,
-        session_expiry_ms: session_expiry_ms,
-        max_offline_sessions: max_offline_sessions,
-    }
-}
-
 
 priv const MAX_POLICY_FILE: u64 = 1048576
 
@@ -95,26 +20,15 @@ priv fn read_policy_file(path: str, what: str) -> str needs { std.sys.Fs } fails
     text
 }
 
-/// Loads users/ACL policy from `TIO_USERS_FILE`, `TIO_ACL_FILE` and `TIO_ALLOW_ANONYMOUS`.
-pub fn policy_from_env() -> (AuthPolicy, AclPolicy) needs { std.sys.Env, std.sys.Fs } fails { PolicyError } {
-    let users_file = std.sys.Env.var("TIO_USERS_FILE") ?? ""
-    let acl_file = std.sys.Env.var("TIO_ACL_FILE") ?? ""
+/// Loads users/ACL policy from resolved `users_file`, `acl_file` and `allow_anonymous`.
+pub fn policy_from_config(users_file: str, acl_file: str, allow_anonymous: bool) -> (AuthPolicy, AclPolicy) needs { std.sys.Fs } fails { PolicyError } {
     let auth_enabled = !users_file.is_empty()
     let users: Vec<AuthUser> = []
-    let allow_anonymous = false
     if auth_enabled {
         let text = read_policy_file(users_file, "users file")?
         users = parse_users(text)?
-        let anon = std.sys.Env.var("TIO_ALLOW_ANONYMOUS") ?? ""
-        if anon.is_empty() || anon == "0" {
-            allow_anonymous = false
-        } else if anon == "1" {
-            allow_anonymous = true
-        } else {
-            fail PolicyError { message: "invalid TIO_ALLOW_ANONYMOUS: ${anon}" }
-        }
     }
-    let auth = AuthPolicy { enabled: auth_enabled, allow_anonymous: allow_anonymous, users: users }
+    let auth = AuthPolicy { enabled: auth_enabled, allow_anonymous: auth_enabled && allow_anonymous, users: users }
     let acl_enabled = !acl_file.is_empty()
     let rules: Vec<AclRule> = []
     if acl_enabled {
@@ -125,35 +39,30 @@ pub fn policy_from_env() -> (AuthPolicy, AclPolicy) needs { std.sys.Env, std.sys
     (auth, acl)
 }
 
-/// Serves MQTT on 127.0.0.1:$PORT; with `TIO_DATA_DIR` non-empty enables durable persistence.
+/// Serves MQTT on the resolved listen address; non-empty `data_dir` enables durable persistence.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals } {
-    let p = port()
-    if p == 0 {
-        std.sys.Stdio.eprintln("tio: PORT must be 1 to 65535")
-        1
-    } else {
-        let parsed = try { limits_from_env()? }
-        let limits: Limits = match parsed {
-            .Ok(value) => value,
-            .Err(err) => {
-                std.sys.Stdio.eprintln("tio: invalid ${err.name}: ${err.value}")
-                return 1
-            },
-        }
-        let policy_opt: Option<(AuthPolicy, AclPolicy)> = try {
-            .Some(policy_from_env()?)
-        } catch {
-            PolicyError { message } => {
-                std.sys.Stdio.eprintln("tio: ${message}")
-                .None
-            },
-        }
-        let .Some(policies) = policy_opt else {
-            return 1
-        }
-        let (auth, acl) = policies
-        let data_dir = std.sys.Env.var("TIO_DATA_DIR") ?? ""
-        std.sys.Stdio.eprintln("tio: mqtt listening on 127.0.0.1:${p}")
-        serve(p.to_u16(), limits, data_dir, move auth, move acl)
+    let cfg_opt: Option<Config> = try {
+        .Some(load_config()?)
+    } catch {
+        ConfigError { message } => {
+            std.sys.Stdio.eprintln("tio: ${message}")
+            .None
+        },
     }
+    let .Some(cfg) = cfg_opt else {
+        return 1
+    }
+    let policy_opt: Option<(AuthPolicy, AclPolicy)> = try {
+        .Some(policy_from_config(cfg.users_file, cfg.acl_file, cfg.allow_anonymous)?)
+    } catch {
+        PolicyError { message } => {
+            std.sys.Stdio.eprintln("tio: ${message}")
+            .None
+        },
+    }
+    let .Some(policies) = policy_opt else {
+        return 1
+    }
+    let (auth, acl) = policies
+    serve(cfg.listen, cfg.limits, cfg.data_dir, cfg.closing_timeout_ms, move auth, move acl)
 }

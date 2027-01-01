@@ -41,6 +41,35 @@ pub fn want_interest(want: PollWant) -> u8 {
     }
 }
 
+/// Earliest closing deadline (ms) from `since` (0 = not closing) folded into `best`.
+pub fn closing_deadline_after(best: u64, since: u64, timeout_ms: u64) -> u64 {
+    if since == 0 { return best }
+    let dl = if since > std.u64.MAX - timeout_ms { std.u64.MAX } else { since + timeout_ms }
+    if dl < best { dl } else { best }
+}
+
+/// True when a closing connection observed at `since` has exceeded `timeout_ms` at `now`.
+pub fn closing_expired(since: u64, now: u64, timeout_ms: u64) -> bool {
+    since != 0 && now >= since && now - since >= timeout_ms
+}
+
+/// Poll timeout in ns: 0 when work is pending, otherwise the earliest of the kernel deadline,
+/// the closing deadline and the signal-check cap.
+pub fn wait_timeout_ns(work: bool, now: u64, deadline: u64, closing_dl: u64, cap_ns: u64) -> u64 {
+    if work { return 0 }
+    let cap_ms = cap_ns / 1000000
+    let best: u64 = cap_ms
+    if deadline != NO_DEADLINE {
+        let ms = if deadline <= now { 0 } else { deadline - now }
+        if ms < best { best = ms }
+    }
+    if closing_dl != NO_DEADLINE {
+        let ms = if closing_dl <= now { 0 } else { closing_dl - now }
+        if ms < best { best = ms }
+    }
+    best * 1000000
+}
+
 priv fn interest_of(mask: u8) -> std.sys.Interest {
     if mask == (INTEREST_READ | INTEREST_WRITE) {
         return std.sys.Interest.of(.Readable).with(.Writable)
@@ -60,6 +89,8 @@ struct Sock {
     /// Poll round and bytes already read from this connection in that round.
     read_round: u64
     read_used: u64
+    /// First time the runtime saw this connection closing (ms); 0 = not yet observed.
+    closing_since: u64
 }
 
 struct Server {
@@ -214,7 +245,7 @@ priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd,
         let raw = client.borrow().raw_fd()
         let handle = raw.to_u64() + 1
         if watch_token(mut poll, raw, handle, std.sys.Interest.of(.Readable)) && open(mut s.broker, handle, now) {
-            s.socks.push(Sock { handle: handle, raw: raw, fd: move client, pending: std.bytes.Bytes.with_capacity(256), read_round: round, read_used: 0 })
+            s.socks.push(Sock { handle: handle, raw: raw, fd: move client, pending: std.bytes.Bytes.with_capacity(256), read_round: round, read_used: 0, closing_since: 0 })
         } else {
             std.sys.Net.close_quiet(move client)
         }
@@ -282,7 +313,7 @@ priv fn on_client(mut s: Server, mut poll: std.sys.Poller, handle: u64, writable
 
 /// Sends what it can, updates poll interest, and closes finished/closing/taken-over sockets.
 /// Returns how many sessions were removed, so the caller can sweep again after wills fan out.
-priv fn sweep_once(mut s: Server, mut poll: std.sys.Poller, now: u64) -> u64 needs { std.sys.Poll, std.sys.Net } {
+priv fn sweep_once(mut s: Server, mut poll: std.sys.Poller, now: u64, closing_timeout_ms: u64) -> u64 needs { std.sys.Poll, std.sys.Net } {
     let removed: u64 = 0
     let total = s.socks.len()
     for _ in 0..total {
@@ -296,12 +327,21 @@ priv fn sweep_once(mut s: Server, mut poll: std.sys.Poller, now: u64) -> u64 nee
             continue
         }
         let closing = is_closing(s.broker, sock.handle)
+        if closing && sock.closing_since == 0 {
+            sock.closing_since = now
+        }
         match try_send(mut s, mut sock, now) {
             .Failed => {
                 close_sock(mut s, mut poll, move sock, now)
                 removed += 1
             },
             .Blocked => {
+                if closing && closing_expired(sock.closing_since, now, closing_timeout_ms) {
+                    // Peer never drained the closing outbox: force close to free slot and FD.
+                    close_sock(mut s, mut poll, move sock, now)
+                    removed += 1
+                    continue
+                }
                 // Wait for writable; while closing or backpressured we do not read any more.
                 let readable = should_read(s.broker, sock.handle)
                 let want: PollWant = if closing {
@@ -340,30 +380,50 @@ priv fn sweep_once(mut s: Server, mut poll: std.sys.Poller, now: u64) -> u64 nee
     removed
 }
 
-/// Serves on `listener` from `poll` until waiting fails.
-pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, move auth: AuthPolicy, move acl: AclPolicy) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
+priv fn server_closing_deadline(s: Server, timeout_ms: u64) -> u64 {
+    let best: u64 = NO_DEADLINE
+    let items = s.socks.view_of()
+    for i in 0..items.len() {
+        best = closing_deadline_after(best, items[i].closing_since, timeout_ms)
+    }
+    best
+}
+
+/// Serves on `listener` from `poll` until SIGTERM (returns 0) or waiting fails (returns 1).
+pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, closing_timeout_ms: u64, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
     let started: Option<Server> = try { .Some(Server.new(limits)?) } catch { std.os.Errno { .. } => .None }
-    let .Some(s) = started else { return std.sys.io(std.sys.IoKind.Invalid, "random") }
+    let .Some(s) = started else {
+        std.sys.Stdio.eprintln("tio: server stopped with an I/O error")
+        return 1
+    }
     configure_policy(mut s.broker, move auth, move acl)
     defer close_server(move s)
+    let watcher_opt: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(watcher) = watcher_opt else {
+        std.sys.Stdio.eprintln("tio: cannot watch SIGTERM")
+        return 1
+    }
+    defer close_watcher(move watcher)
     let listener_raw = listener.borrow().raw_fd()
     if !watch_token(mut poll, listener_raw, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
-        return std.sys.io(std.sys.IoKind.Invalid, "listener")
+        std.sys.Stdio.eprintln("tio: server stopped with an I/O error")
+        return 1
     }
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
-    loop {
+    let graceful: bool = loop {
+        let sig_opt: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(watcher)? } catch { std.sys.IoError { .. } => .None }
+        if sig_opt is .Some(_) {
+            break true
+        }
         let now = now_ms()
         let dl = deadline(mut s.broker)
         let work = has_work(s.broker)
-        let timeout: Option<u64> = if work {
-            .Some(0)
-        } else if dl == NO_DEADLINE {
-            .None
-        } else if dl > now {
-            .Some((dl - now) * 1000000)
-        } else {
-            .Some(0)
-        }
+        let closing_dl = server_closing_deadline(s, closing_timeout_ms)
+        let timeout: Option<u64> = .Some(wait_timeout_ns(work, now, dl, closing_dl, SIGNAL_POLL_NS))
         let failed: Option<std.sys.IoError> = try {
             let _ = std.sys.Poll.wait(mut poll, mut ready, timeout)?
             let now2 = now_ms()
@@ -380,7 +440,7 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, move a
             service(mut s.broker, now2)
             tick(mut s.broker, now2)
             loop {
-                let removed = sweep_once(mut s, mut poll, now2)
+                let removed = sweep_once(mut s, mut poll, now2, closing_timeout_ms)
                 if removed == 0 {
                     break
                 }
@@ -390,9 +450,15 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, move a
             err => .Some(err),
         }
         match failed {
-            .Some(value) => break value,
+            .Some(_) => break false,
             .None => continue,
         }
+    }
+    if graceful {
+        0
+    } else {
+        std.sys.Stdio.eprintln("tio: server stopped with an I/O error")
+        1
     }
 }
 
@@ -430,7 +496,7 @@ priv fn compact_journal_if_due(mut store: Store, b: Broker) -> bool needs { std.
 
 /// Serves with durable persistence enabled (`data_dir` non-empty). Returns 0 on graceful
 /// SIGTERM shutdown (after snapshot compaction), 1 on any I/O or persistence failure.
-priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, data_dir: str, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, data_dir: str, closing_timeout_ms: u64, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
     let seed_opt: Option<[u8; 16]> = try { .Some(random_seed()?) } catch { std.os.Errno { .. } => .None }
     let .Some(seed) = seed_opt else {
         std.sys.Stdio.eprintln("tio: persistence: no randomness for broker seed")
@@ -488,16 +554,8 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
         let now = now_ms()
         let dl = deadline(mut s.broker)
         let work = has_work(s.broker)
-        let timeout: Option<u64> = if work {
-            .Some(0)
-        } else if dl == NO_DEADLINE {
-            .Some(SIGNAL_POLL_NS)
-        } else if dl > now {
-            let want = (dl - now) * 1000000
-            if want > SIGNAL_POLL_NS { .Some(SIGNAL_POLL_NS) } else { .Some(want) }
-        } else {
-            .Some(0)
-        }
+        let closing_dl = server_closing_deadline(s, closing_timeout_ms)
+        let timeout: Option<u64> = .Some(wait_timeout_ns(work, now, dl, closing_dl, SIGNAL_POLL_NS))
         let ready = Vec.with_capacity(std.sys.POLL_BATCH)
         let failed: Option<std.sys.IoError> = try {
             let _ = std.sys.Poll.wait(mut poll, mut ready, timeout)?
@@ -539,7 +597,7 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
         }
         let now3 = now_ms()
         loop {
-            let removed = sweep_once(mut s, mut poll, now3)
+            let removed = sweep_once(mut s, mut poll, now3, closing_timeout_ms)
             if removed == 0 {
                 break
             }
@@ -578,18 +636,20 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
     }
 }
 
-/// Listens on 127.0.0.1:`port` and serves; returns the process exit code.
+/// Listens on `listen` and serves; returns the process exit code.
 /// With an empty `data_dir` it is the memory-only server; otherwise durable persistence is on.
-pub fn serve(port: u16, limits: Limits, data_dir: str, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+pub fn serve(listen: std.sys.SocketAddr, limits: Limits, data_dir: str, closing_timeout_ms: u64, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+    let listen_text = std.sys.SocketAddr.text(listen)
     let listener_opt: Option<std.os.Fd> = try {
-        .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?)
+        .Some(std.sys.Net.listen(listen, std.sys.ListenOptions {})?)
     } catch {
         std.sys.IoError { .. } => .None,
     }
     let .Some(listener) = listener_opt else {
-        std.sys.Stdio.eprintln("tio: cannot listen")
+        std.sys.Stdio.eprintln("tio: cannot listen on ${listen_text}")
         return 1
     }
+    std.sys.Stdio.eprintln("tio: mqtt listening on ${listen_text}")
     let nonblocked = try {
         std.sys.Net.set_nonblocking(listener, true)?
         true
@@ -613,11 +673,9 @@ pub fn serve(port: u16, limits: Limits, data_dir: str, move auth: AuthPolicy, mo
     }
     let q = queue
     let code = if data_dir.is_empty() {
-        let _stopped = run(listener, mut q, limits, move auth, move acl)
-        std.sys.Stdio.eprintln("tio: server stopped with an I/O error")
-        1
+        run(listener, mut q, limits, closing_timeout_ms, move auth, move acl)
     } else {
-        run_persistent(listener, mut q, limits, data_dir, move auth, move acl)
+        run_persistent(listener, mut q, limits, data_dir, closing_timeout_ms, move auth, move acl)
     }
     std.sys.Poll.close(mut q) ?? ()
     std.sys.Net.close_quiet(move listener)
@@ -648,4 +706,27 @@ test "runtime poll interest pauses reads on backpressure and resumes when draine
     assert want_interest(.Sending) == (INTEREST_READ | INTEREST_WRITE)
     assert want_interest(.Paused) == INTEREST_WRITE
     assert want_interest(.Closing) == INTEREST_WRITE
+}
+
+test "closing timeout deadline and expiry helpers" {
+    assert closing_deadline_after(NO_DEADLINE, 0, 300) == NO_DEADLINE
+    assert closing_deadline_after(NO_DEADLINE, 1000, 300) == 1300
+    assert closing_deadline_after(1300, 1200, 300) == 1300
+    assert closing_deadline_after(1300, 1100, 300) == 1300
+    assert closing_deadline_after(1300, 900, 300) == 1200
+    assert !closing_expired(0, 5000, 300)
+    assert !closing_expired(1000, 1299, 300)
+    assert closing_expired(1000, 1300, 300)
+    assert closing_expired(1000, 1400, 300)
+}
+
+test "poll timeout takes earliest of kernel deadline, closing deadline and signal cap" {
+    assert wait_timeout_ns(true, 1000, 2000, 1500, SIGNAL_POLL_NS) == 0
+    assert wait_timeout_ns(false, 1000, NO_DEADLINE, NO_DEADLINE, SIGNAL_POLL_NS) == SIGNAL_POLL_NS
+    assert wait_timeout_ns(false, 1000, NO_DEADLINE, 1050, SIGNAL_POLL_NS) == 50000000
+    assert wait_timeout_ns(false, 1000, NO_DEADLINE, 1200, SIGNAL_POLL_NS) == SIGNAL_POLL_NS
+    assert wait_timeout_ns(false, 1000, 1050, 1200, SIGNAL_POLL_NS) == 50000000
+    assert wait_timeout_ns(false, 1000, 1200, 1100, SIGNAL_POLL_NS) == SIGNAL_POLL_NS
+    assert wait_timeout_ns(false, 1000, 900, NO_DEADLINE, SIGNAL_POLL_NS) == 0
+    assert wait_timeout_ns(false, 1000, NO_DEADLINE, 900, SIGNAL_POLL_NS) == 0
 }

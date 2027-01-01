@@ -147,7 +147,7 @@ main.blood                   示例入口
 - TLS 仍按既定决策由前置代理终止（不在 broker 内做）；密码哈希只用加盐慢哈希（PBKDF2-SHA256，常量时间比较；迭代次数下限/上限在 README 写明）
 - 验收项：`tests/auth` 8 项（认证拒绝/成功、失败认证不扰动现有连接与会话、匿名开关与非法 env、ACL 订阅覆盖矩阵+混合 SUBACK、publish 拒绝关闭与用户隔离、遗嘱+retained ACL、非法 users/ACL 文件启动失败、会话归属跨持久化重启）；回归 `verify-all.sh` 全绿
 
-### P5a 配置、监听地址与僵死连接收尾（验收先行，待实现）
+### P5a 配置、监听地址与僵死连接收尾（完成）
 
 黑盒契约（验收脚本 `tests/ops/ops_broker.py`，门禁 `scripts/verify-ops.sh`）：
 
@@ -182,7 +182,7 @@ main.blood                   示例入口
 
 ## 风险与约束
 
-- Blood pre-alpha（0.0.29）：锁定工具链；已知坑（忽略 `bool`/`Result` 不报错、并发 build 会互相干扰、二进制字节受 store 历史影响）写进开发注意事项
+- Blood pre-alpha（0.0.29）：锁定工具链；已知坑（忽略 `bool`/`Result` 不报错、并发 build 会互相干扰、二进制字节受 store 历史影响）写进开发注意事项；官方 llms.txt 明确标准库密码学/TLS 未审计、不建议生产使用，本项目的 PBKDF2 认证依赖 `std.crypto`，需在文档/风险中披露
 - 所有权：slab + 下标先做小原型（消息 slab + 订阅 trie）验证 Blood 下可行再铺开
 - 仅 macOS arm64 实机验证过；Linux 在 P2 必须实测
 - 单线程吞吐上限未知：P2 只摸底，不够再评估多线程收/发（状态仍单线程）

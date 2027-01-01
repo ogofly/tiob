@@ -14,7 +14,19 @@ blood test
 blood lint
 scripts/check-core.sh                  # 内核纯性检查（无 needs/IO/时钟/随机）
 blood build                            # 产出 ./tio
-PORT=1883 ./tio                        # 默认 1883；只监听 127.0.0.1
+PORT=1883 ./tio                        # 默认监听 127.0.0.1:1883；可用 TIO_CONFIG 指定配置文件
+```
+
+```sh
+# tio.conf（key = value，# 整行注释；环境变量优先于配置文件，空环境变量视为未设置）
+cat > tio.conf <<'CONF'
+listen = 0.0.0.0:1883
+max_sessions = 10000
+data_dir = /var/lib/tio
+users_file = /etc/tio/users
+acl_file = /etc/tio/acl
+CONF
+TIO_CONFIG=tio.conf ./tio
 ```
 
 ```sh
@@ -45,6 +57,7 @@ mosquitto_pub -h 127.0.0.1 -p 1883 -t 'a/b/c' -m hi
 - `PORT` 环境变量（1–65535，默认 1883），监听 `127.0.0.1`
 - 持久化（`TIO_DATA_DIR` 非空时开启；未设置/为空保持纯内存模式）：retained、clean=0 会话（订阅/授予 QoS、出站 QoS 1/2 inflight 与等待队列、离线队列、入站 QoS 2 pending）落盘并在重启/SIGKILL 后恢复；先 fsync 再发 ACK/响应（详见下节）
 - 认证与 ACL（`TIO_USERS_FILE` / `TIO_ACL_FILE` 非空时开启；未设置/为空保持匿名开放）：PBKDF2-SHA256 加盐口令校验、匿名开关、按用户 publish/subscribe/遗嘱 ACL、clean=0 会话归属防跨用户劫持（详见下节）
+- 配置与运维（P5a）：`TIO_CONFIG` 配置文件（监听地址/数据目录/用户/ACL/全部上限/closing 超时）、`listen` 支持 `0.0.0.0` 与 IPv6 字面量、环境变量覆盖配置、closing 超时强制释放僵死连接、SIGTERM 优雅退出（内存/持久化模式退出码 0）
 - 上限/定时环境变量（正整数；非法/0/溢出时打印 `tio: invalid <NAME>: <value>` 到 stderr 并在监听前退出 1）：`TIO_MAX_PACKET`（默认 1048576）、`TIO_MAX_OUTBOX`（1048576）、`TIO_MAX_INBOX`（默认生效的 `max_packet + 4096 + 8`）、`TIO_MAX_SESSIONS`（10000，并发连接上限；离线会话不占名额）、`TIO_MAX_SUBSCRIPTIONS`（10000）、`TIO_MAX_RETAINED`（10000）、`TIO_MAX_RETAINED_BYTES`（16 MiB）、`TIO_MAX_STORED_BYTES`（64 MiB）、`TIO_MAX_INFLIGHT`（每会话 QoS 1/2 在途窗口与入站 QoS 2 pending 上限，20）、`TIO_RETRY_MS`（QoS 1/2 重传间隔毫秒，20000）、`TIO_MAX_QUEUED_BYTES`（离线会话 FIFO 队列逻辑字节上限，1 MiB）、`TIO_SESSION_EXPIRY_MS`（离线会话过期毫秒，86400000 = 24h）、`TIO_MAX_OFFLINE_SESSIONS`（离线 clean=0 会话数上限，含空会话，10000）
 
 
@@ -65,6 +78,16 @@ mosquitto_pub -h 127.0.0.1 -p 1883 -t 'a/b/c' -m hi
 - **优雅退出**：SIGTERM（持久化模式）停止接受新连接/处理循环 → flush → 写 `snapshot`（压缩）→ 清空 `journal` → 关闭并以退出码 0 结束
 - **恢复后行为**：clean=0 会话重连 `session_present=1`；inflight 以 `DUP=1` 同 pid 重传，QoS 2 AwaitPubcomp 只重发 PUBREL；等待队列在 PUBACK 后晋升；离线队列 FIFO（`DUP=0`）；入站 QoS 2 pending 等 PUBREL 完成且只投递一次；retained 存 QoS 保留；恢复时按当前 `TIO_MAX_*` 限制确定性丢弃超出部分（已恢复 inflight 即使超 `max_inflight` 也保留重传但阻塞新晋升）
 - **限制**：每轮写完整状态帧而非增量（写放大/序列化开销随状态大小增长，高频大状态写会明显变慢）；在线压缩会写全量快照，状态越大停顿越明显，压缩瞬间 journal 峰值约为阈值 + 一个状态帧；单次启动读取上限 256 MiB（合法单状态帧超过则启动失败）；崩溃时仍在线的 clean=0 会话恢复后的离线时间从重启时刻起算（不记录崩溃前最后活动时间）；遗嘱与未发出 outbox 不持久化；QoS 1 仍至少一次，重启重传可能产生重复；数据文件权限依赖进程 umask（未强制 0600）
+
+## 配置、监听与僵死连接（P5a）
+
+- **配置文件**：`TIO_CONFIG=<path>`（非空）读取 `key = value`；整行 `#` 注释、空行忽略，key/value 两侧空白忽略；重复键、未知键、无 `=`、空 key/value、非法值、文件缺失/不可读/非 UTF-8 → 启动失败（打印 `tio: ...`，退出码 1，监听前失败）。空/未设置 `TIO_CONFIG` 用内置默认
+  - 键：`listen`、`data_dir`、`users_file`、`acl_file`、`allow_anonymous`（0/1）、`closing_timeout_ms`（默认 5000）、`max_packet`、`max_outbox`、`max_inbox`、`max_sessions`、`max_subscriptions`、`max_retained`、`max_retained_bytes`、`max_stored_bytes`、`max_inflight`、`retry_ms`、`max_queued_bytes`、`session_expiry_ms`、`max_offline_sessions`
+  - `listen = <ipv4>:<port>`（如 `127.0.0.1:1883`、`0.0.0.0:1883`）或 `[<ipv6>]:<port>`（如 `[::1]:1883`）；端口 1–65535；非法/端口 0/主机名 → 启动失败
+- **优先级**：环境变量 > 配置文件 > 默认；空环境变量视为未设置（不覆盖配置）。`TIO_LISTEN` 覆盖完整监听地址；`PORT` 仅覆盖最终监听地址的端口部分；`TIO_DATA_DIR`/`TIO_USERS_FILE`/`TIO_ACL_FILE`/`TIO_ALLOW_ANONYMOUS`/`TIO_CLOSING_TIMEOUT_MS` 与既有 `TIO_MAX_*`/`TIO_RETRY_MS`/`TIO_SESSION_EXPIRY_MS` 覆盖对应配置键（非法值启动失败，`TIO_MAX_*` 仍打印 `tio: invalid <NAME>: <value>`）。无配置时默认监听 `127.0.0.1:$PORT`（默认 1883）
+- **closing 超时**：被内核标记 closing（outbox 溢出）的连接从运行时首次观察到起计时；超过 `closing_timeout_ms`（env `TIO_CLOSING_TIMEOUT_MS`）仍未写完（对端不读导致发送缓冲满）→ 强制关闭 socket、移除 poll、释放会话槽位与 FD，不等对端。poll 超时取内核 deadline、最早 closing 到期时间与 100ms 信号检查上限的最小值；正常在超时前排空完仍按原逻辑关闭
+- **SIGTERM 优雅退出**：内存模式与持久化模式都安装 SIGTERM watcher；收到后停止循环、关闭监听/poller/连接并以退出码 0 结束（持久化模式额外 flush + snapshot + 清空 journal）；不再打印误导性 I/O 错误；I/O 错误仍退出 1
+- **限制**：配置/用户/ACL 文件仅启动时读取，无热加载；`listen` 仅接受 IP 字面量（不接受主机名/DNS）；配置文件读取上限 1 MiB
 
 ## 认证与 ACL（P4）
 
@@ -89,7 +112,8 @@ mosquitto_pub -h 127.0.0.1 -p 1883 -t 'a/b/c' -m hi
 - 待补发 retained 任务按 accepted filter 快照匹配消息副本（message slab 引用），重叠过滤器大量匹配时内存按匹配份数放大；快照不额外计入 `stored_bytes`，释放随任务清理完成
 - 内核每会话单次 `receive`/`service` 工作预算 64 报文、单批 retained 32 条、运行时每连接每轮读上限 64 KiB 为固定常量（未做环境变量）
 - 无 TLS（TLS 由前置代理终止；认证/ACL 已实现但明文 TCP 传输密码）
-- 无运行时配置热加载（用户/ACL/limits 均启动时读取）
+- 工具链风险：Blood 处于 pre-alpha（无 1.0 前兼容承诺），其标准库密码学代码未审计（本项目认证使用 `std.crypto.pbkdf2`/`ct_eq`）；按 Blood 官方提示，密码学/生产关键部署前应自行评估或只在受控环境使用
+- 无运行时配置热加载（配置/用户/ACL/limits 均启动时读取）
 - 无 `$SYS` 统计主题、无共享订阅、无桥接
 - 单连接单包上限 1 MiB（剩余长度），发件箱上限 1 MiB（慢客户端的自身请求/retained 补发在约 3/4 高水位暂停读并于 1/2 低水位恢复；实时路由/重传超出仍关闭）
 
@@ -117,6 +141,7 @@ mosquitto_pub -h 127.0.0.1 -p 1883 -t 'a/b/c' -m hi
 | `broker.blood` | 纯内核：`open/receive/closed/tick/deadline/take_out/wrote` + `should_read/has_work/has_work_for/service`、`outbox_high/outbox_low`、`stored_bytes`；会话 slab（连接与持久会话分离）、SecureMap、订阅/retained trie（含授予 QoS/retained QoS 0/1/2）、消息 slab 引用计数、QoS 1/2 inflight 状态机与等待队列、入站 QoS 2 pending、离线队列与过期/淘汰、retained 分批待补发任务、合并 keepalive+QoS1/QoS2-PUBLISH/QoS2-PUBREL 重传+session-expiry 定时器堆、上限与记账；持久状态导出/恢复（`export_state`/`decode_state`）与帧编解码/校验/撕裂尾扫描 |
 | `persist.blood` | 持久化运行时：数据目录、journal/snapshot 文件读写与 fsync、尾部截断、原子压缩、1 MiB 在线压缩阈值 |
 | `auth.blood` | 纯策略：users/ACL 文件解析与校验、PBKDF2-HMAC-SHA256 口令校验（常量时间比较）、publish/subscribe 判定、过滤器覆盖算法（含单元测试） |
+| `config.blood` | 纯配置解析与优先级合并（`TIO_CONFIG` 文件 + 环境变量覆盖）、listen 地址解析；`main.blood` 加载并校验后交给运行时 |
 | `server.blood` | 运行时：非阻塞 TCP + poll、收发、每连接每轮 64 KiB 读预算、高水位暂停/低水位恢复 poll 兴趣、0 超时 pump 驱动内核 `service`、定时器唤醒；持久化模式（SIGTERM 优雅退出、先落盘再写 socket、在线压缩） |
 | `core_tests.blood` | 确定性随机回放与随机字节不变量测试（同 seed 同输入逐字节一致） |
 | `main.blood` | `PORT` 与 `TIO_MAX_*` / `TIO_RETRY_MS` / `TIO_SESSION_EXPIRY_MS` 环境变量解析、Limits 构造与入口 |
@@ -147,15 +172,17 @@ mosquitto_pub -h 127.0.0.1 -p 1883 -t 'a/b/c' -m hi
 | `scripts/verify-persistence.sh` | P3 持久化门禁 |
 | `tests/auth/auth_acl_broker.py` | P4 认证/ACL 黑盒验收（8 项：认证拒绝/成功与二进制密码、失败认证不扰动现有连接、匿名开关/非法 env、订阅覆盖矩阵+混合 SUBACK、publish 拒绝关闭与用户隔离、遗嘱/retained ACL、非法文件启动失败、会话归属跨持久化重启） |
 | `scripts/verify-auth.sh` | P4 认证/ACL 门禁 |
+| `tests/ops/ops_broker.py` | P5a 运维黑盒验收（4 项：配置 listen/limits + 环境变量覆盖、0.0.0.0 监听与非法配置/坏 TIO_LISTEN/占用端口启动失败、closing 超时释放僵死连接槽位、内存模式 SIGTERM 退出 0） |
+| `scripts/verify-ops.sh` | P5a 配置/监听/closing 超时/SIGTERM 门禁 |
 | `scripts/verify-conformance.sh` | 净室一致性套件 + Mosquitto 校准 |
 | `scripts/mutant-check.sh` | 8 个植入故障变异体必须被对应测试杀死 |
 | `scripts/verify-clients.sh` / `verify-chaos.sh` / `verify-leak.sh` / `verify-upstream.sh` / `bench.sh` | 对应 P2 验收与摸底脚本 |
-| `scripts/verify-all.sh` | 全量验证总入口：verify-p1f + persistence + auth + conformance + mutants + clients + chaos + leak + upstream |
+| `scripts/verify-all.sh` | 全量验证总入口：verify-p1f + persistence + auth + ops + conformance + mutants + clients + chaos + leak + upstream |
 | `docs/verification.md` / `docs/perf-baseline.md` | P2 验证结果总览与性能摸底基线 |
 
 ## 测试
 
-- `blood test`：111 个单测，覆盖 varint 边界与分包、各报文解析（含 PUBREC/PUBREL/PUBCOMP 校验与编码、PUBLISH QoS 2）、UTF-8/控制字符校验、主题匹配表（取自 Mosquitto `03-pattern-matching.py`）、QoS 1 入站、PUBACK、retained、will、keepalive 1.5× 定时器、顶替、重叠/多订阅、拆包、包/收件箱/发件箱上限、确定性随机回放、随机字节不变量，P1b 的 trie 匹配/回收/`$` 规则、retained trie 补发、SecureMap 顶替、slab 复用、消息共享/引用释放/控制帧顺序、定时器堆陈旧项、`stored_bytes` 精确记账与各项上限边界，P1c 的 SUBACK 授予/重复订阅替换/混合重叠订阅各自 QoS、QoS 1 帧字节与 pid 分配跳过/回绕/复用、在途窗口 FIFO 晋升、PUBACK 释放与未知/重复 PUBACK 忽略、DUP=1 重传/到期重排/停传/陈旧定时器、keepalive+多路重传混合堆、retained QoS 补发、will QoS、QoS 1 未确认记账（入队→take_out→wrote→PUBACK/关闭归零）、等待队列/outbox/stored 上限与 retained 补发豁免，P1d 的 clean=0 断线保留与重连 `session_present`、clean=1 丢弃/顶替、离线 QoS 1 FIFO/QoS 0 丢弃/重叠订阅、离线 `max_queued_bytes` 与全局 `max_stored_bytes` 丢新、重连 inflight DUP=1 同 pid 顺序与定时器重排+窗口晋升、过期定时器与在线不计时/过期 CONNECT 处理、最旧离线确定性淘汰与状态释放、clean=0/clean=1 顶替恢复与丢弃、旧句柄清理不误删新会话、遗嘱触发后保留离线会话、混合定时器与槽位/handle 复用陈旧项、离线会话不占 `max_sessions` 连接名额、记账精确归零，以及 P1e 的 SUBACK 授 2、入站 QoS 2 PUBREC 去重/PUBREL 路由/retained 存储时机/重复与未知 PUBREL、出站 QoS 2 完整握手与状态迁移、PUBLISH DUP 与 PUBREL 两种重传及 PUBCOMP 后停止、未知 PUBREC→PUBREL 与未知 PUBCOMP 忽略、PRE-CONNECT ack 断开、QoS 1/QoS 2 混合窗口 FIFO 与 pid 唯一、持久会话重连两种状态恢复与入站 pending 跨重连/clean=1/过期释放、QoS 2 各步精确记账与归零、retained/will QoS 2 与 min 投递、五类定时器混合堆与陈旧项失效、入站 pending 上限/stored 上限/实时路由超限关闭接收方/离线 QoS 2 队列/`max_outbox` 约束，以及 P1f 的 outbox 高低水位滞回暂停/恢复与 `max_outbox` 硬线、ping 洪泛不越界不断开、`receive` 每调用 64 报文预算与 inbox 剩余/`service` 推进、两会话积压按预算交替公平推进、retained 多 filter 顺序分批跨排空续发、QoS1/2 retained 分批与窗口/等待队列/ACK 配合、取消订阅/关闭/持久断线/过期/顶替清理待补发引用与记账、timer deadline 与 pump 共存、运行时每轮读预算与 poll 兴趣恢复逻辑，以及 P4 的用户文件解析/非法输入、PBKDF2 字节精确校验、ACL 解析、publish/订阅覆盖矩阵与匿名/用户隔离
+- `blood test`：117 个单测，覆盖 varint 边界与分包、各报文解析（含 PUBREC/PUBREL/PUBCOMP 校验与编码、PUBLISH QoS 2）、UTF-8/控制字符校验、主题匹配表（取自 Mosquitto `03-pattern-matching.py`）、QoS 1 入站、PUBACK、retained、will、keepalive 1.5× 定时器、顶替、重叠/多订阅、拆包、包/收件箱/发件箱上限、确定性随机回放、随机字节不变量，P1b 的 trie 匹配/回收/`$` 规则、retained trie 补发、SecureMap 顶替、slab 复用、消息共享/引用释放/控制帧顺序、定时器堆陈旧项、`stored_bytes` 精确记账与各项上限边界，P1c 的 SUBACK 授予/重复订阅替换/混合重叠订阅各自 QoS、QoS 1 帧字节与 pid 分配跳过/回绕/复用、在途窗口 FIFO 晋升、PUBACK 释放与未知/重复 PUBACK 忽略、DUP=1 重传/到期重排/停传/陈旧定时器、keepalive+多路重传混合堆、retained QoS 补发、will QoS、QoS 1 未确认记账（入队→take_out→wrote→PUBACK/关闭归零）、等待队列/outbox/stored 上限与 retained 补发豁免，P1d 的 clean=0 断线保留与重连 `session_present`、clean=1 丢弃/顶替、离线 QoS 1 FIFO/QoS 0 丢弃/重叠订阅、离线 `max_queued_bytes` 与全局 `max_stored_bytes` 丢新、重连 inflight DUP=1 同 pid 顺序与定时器重排+窗口晋升、过期定时器与在线不计时/过期 CONNECT 处理、最旧离线确定性淘汰与状态释放、clean=0/clean=1 顶替恢复与丢弃、旧句柄清理不误删新会话、遗嘱触发后保留离线会话、混合定时器与槽位/handle 复用陈旧项、离线会话不占 `max_sessions` 连接名额、记账精确归零，以及 P1e 的 SUBACK 授 2、入站 QoS 2 PUBREC 去重/PUBREL 路由/retained 存储时机/重复与未知 PUBREL、出站 QoS 2 完整握手与状态迁移、PUBLISH DUP 与 PUBREL 两种重传及 PUBCOMP 后停止、未知 PUBREC→PUBREL 与未知 PUBCOMP 忽略、PRE-CONNECT ack 断开、QoS 1/QoS 2 混合窗口 FIFO 与 pid 唯一、持久会话重连两种状态恢复与入站 pending 跨重连/clean=1/过期释放、QoS 2 各步精确记账与归零、retained/will QoS 2 与 min 投递、五类定时器混合堆与陈旧项失效、入站 pending 上限/stored 上限/实时路由超限关闭接收方/离线 QoS 2 队列/`max_outbox` 约束，以及 P1f 的 outbox 高低水位滞回暂停/恢复与 `max_outbox` 硬线、ping 洪泛不越界不断开、`receive` 每调用 64 报文预算与 inbox 剩余/`service` 推进、两会话积压按预算交替公平推进、retained 多 filter 顺序分批跨排空续发、QoS1/2 retained 分批与窗口/等待队列/ACK 配合、取消订阅/关闭/持久断线/过期/顶替清理待补发引用与记账、timer deadline 与 pump 共存、运行时每轮读预算与 poll 兴趣恢复逻辑，P4 的用户文件解析/非法输入、PBKDF2 字节精确校验、ACL 解析、publish/订阅覆盖矩阵与匿名/用户隔离，以及 P5a 的配置文件解析/非法/重复/优先级、IPv4/IPv6 listen 解析、closing 超时计算与 poll 等待超时
 - 端到端：先 `PORT=18883 ./tio`，再 `PORT=18883 scripts/e2e.sh`（需要 `mosquitto_pub`/`mosquitto_sub`；含原始 socket 的 keepalive/超限包/分片/畸形用例）
 - 差分：`python3 tests/diff/diff_broker.py --bin ./tio`（需要 Mosquitto 2.1.2；88 用例，仅 2 条协议版本 allowlist）
 - 变异 fuzz：`python3 tests/fuzz/fuzz_broker.py --bin ./tio --seconds 60 --seed 1`（断言存活、可服务、RSS 有界；失败打印 seed 与输入）
@@ -174,6 +201,7 @@ mosquitto_pub -h 127.0.0.1 -p 1883 -t 'a/b/c' -m hi
 - 性能摸底：`scripts/bench.sh`
 - 持久化验收：`scripts/verify-persistence.sh`（含 SIGKILL 重启/在线压缩）
 - 认证/ACL 验收：`scripts/verify-auth.sh`（PBKDF2 用户、匿名开关、ACL 覆盖矩阵、会话归属）
+- 配置/运维验收：`scripts/verify-ops.sh`（配置文件/环境变量优先级、监听地址、closing 超时、SIGTERM 退出 0）
 - 全量：`scripts/verify-all.sh`（结果汇总见 `docs/verification.md`）
 - 公平/背压/分批验收：`python3 tests/fairness/fairness_broker.py --bin ./tio`
 - 单一门禁：`scripts/verify-core.sh`；`FUZZ_SECONDS=10 scripts/verify-p1f.sh`；`scripts/verify-all.sh`

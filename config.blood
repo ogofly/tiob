@@ -1,0 +1,448 @@
+/// Configuration: defaults < `TIO_CONFIG` file < non-empty environment variables.
+/// Pure parsing helpers live here beside the runtime loader so precedence stays testable.
+namespace tio
+
+/// Configuration startup failure with a human-readable reason.
+pub struct ConfigError {
+    pub message: str
+}
+
+/// Resolved runtime configuration.
+pub struct Config {
+    pub listen: std.sys.SocketAddr
+    pub data_dir: str
+    pub users_file: str
+    pub acl_file: str
+    pub allow_anonymous: bool
+    pub closing_timeout_ms: u64
+    pub limits: Limits
+}
+
+/// Maximum config file size read at startup.
+pub const MAX_CONFIG_FILE: u64 = 1048576
+
+pub const DEFAULT_CLOSING_TIMEOUT_MS: u64 = 5000
+
+priv struct FileConfig {
+    listen: Option<std.sys.SocketAddr>
+    data_dir: Option<str>
+    users_file: Option<str>
+    acl_file: Option<str>
+    allow_anonymous: Option<bool>
+    closing_timeout_ms: Option<u64>
+    max_packet: Option<u64>
+    max_outbox: Option<u64>
+    max_inbox: Option<u64>
+    max_sessions: Option<u64>
+    max_subscriptions: Option<u64>
+    max_retained: Option<u64>
+    max_retained_bytes: Option<u64>
+    max_stored_bytes: Option<u64>
+    max_inflight: Option<u64>
+    retry_ms: Option<u64>
+    max_queued_bytes: Option<u64>
+    session_expiry_ms: Option<u64>
+    max_offline_sessions: Option<u64>
+}
+
+priv fn empty_file_config() -> FileConfig {
+    FileConfig {
+        listen: .None,
+        data_dir: .None,
+        users_file: .None,
+        acl_file: .None,
+        allow_anonymous: .None,
+        closing_timeout_ms: .None,
+        max_packet: .None,
+        max_outbox: .None,
+        max_inbox: .None,
+        max_sessions: .None,
+        max_subscriptions: .None,
+        max_retained: .None,
+        max_retained_bytes: .None,
+        max_stored_bytes: .None,
+        max_inflight: .None,
+        retry_ms: .None,
+        max_queued_bytes: .None,
+        session_expiry_ms: .None,
+        max_offline_sessions: .None,
+    }
+}
+
+/// Decimal positive integer (no sign, no whitespace, no zero, no overflow).
+pub fn parse_positive(name: str, text: str) -> u64 fails { ConfigError } {
+    if text.is_empty() {
+        fail ConfigError { message: "invalid ${name}: ${text}" }
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            fail ConfigError { message: "invalid ${name}: ${text}" }
+        }
+    }
+    let n = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail ConfigError { message: "invalid ${name}: ${text}" },
+        std.Overflow {} => fail ConfigError { message: "invalid ${name}: ${text}" },
+    }
+    if n == 0 {
+        fail ConfigError { message: "invalid ${name}: ${text}" }
+    }
+    n
+}
+
+/// `0`/`1` only.
+pub fn parse_bool(name: str, text: str) -> bool fails { ConfigError } {
+    if text == "0" {
+        false
+    } else if text == "1" {
+        true
+    } else {
+        fail ConfigError { message: "invalid ${name}: ${text}" }
+    }
+}
+
+/// Parses `listen = <ipv4>:<port>` or `[<ipv6>]:<port>` (literal IPs, port 1..65535).
+pub fn parse_listen(text: str) -> std.sys.SocketAddr fails { ConfigError } {
+    if text.starts_with("[") {
+        let close_opt: Option<u64> = try { .Some(text.find("]:")?) } catch { std.NotFound {} => .None }
+        let .Some(close) = close_opt else {
+            fail ConfigError { message: "invalid listen address: ${text}" }
+        }
+        if close < 1 || close + 2 >= text.len() {
+            fail ConfigError { message: "invalid listen address: ${text}" }
+        }
+        let host = text[1..close]
+        let port_text = text[close + 2..text.len()]
+        let port = parse_positive("listen port", port_text)?
+        if port > 65535 {
+            fail ConfigError { message: "invalid listen address: ${text}" }
+        }
+        let ip = try {
+            std.sys.Ipv6Addr.parse(host)?
+        } catch {
+            std.Malformed { .. } => fail ConfigError { message: "invalid listen address: ${text}" },
+        }
+        std.sys.SocketAddr.v6(ip, port.to_u16())
+    } else {
+        let pair_opt: Option<std.text.Pair> = try { .Some(text.split_once(":")?) } catch { std.NotFound {} => .None }
+        let .Some(pair) = pair_opt else {
+            fail ConfigError { message: "invalid listen address: ${text}" }
+        }
+        let host = pair.before
+        let port_text = pair.after
+        if host.is_empty() || port_text.contains(":") {
+            fail ConfigError { message: "invalid listen address: ${text}" }
+        }
+        let port = parse_positive("listen port", port_text)?
+        if port > 65535 {
+            fail ConfigError { message: "invalid listen address: ${text}" }
+        }
+        let ip = try {
+            std.sys.Ipv4Addr.parse(host)?
+        } catch {
+            std.Malformed { .. } => fail ConfigError { message: "invalid listen address: ${text}" },
+        }
+        std.sys.SocketAddr.v4(ip, port.to_u16())
+    }
+}
+
+/// Parses and validates a config file body. Unknown keys, malformed lines, duplicates and
+/// invalid values all fail.
+pub fn parse_config_text(text: str) -> FileConfig fails { ConfigError } {
+    let cfg = empty_file_config()
+    let lines = text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let pair_opt: Option<std.text.Pair> = try { .Some(line.split_once("=")?) } catch { std.NotFound {} => .None }
+        let .Some(pair) = pair_opt else {
+            fail ConfigError { message: "config line missing '=': ${line}" }
+        }
+        let key = pair.before.trim()
+        let value = pair.after.trim()
+        if key.is_empty() {
+            fail ConfigError { message: "config line with empty key" }
+        }
+        if value.is_empty() {
+            fail ConfigError { message: "config key ${key} has empty value" }
+        }
+        if key == "listen" {
+            if cfg.listen is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.listen = .Some(parse_listen(value)?)
+        } else if key == "data_dir" {
+            if cfg.data_dir is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.data_dir = .Some(value.clone())
+        } else if key == "users_file" {
+            if cfg.users_file is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.users_file = .Some(value.clone())
+        } else if key == "acl_file" {
+            if cfg.acl_file is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.acl_file = .Some(value.clone())
+        } else if key == "allow_anonymous" {
+            if cfg.allow_anonymous is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.allow_anonymous = .Some(parse_bool(key, value)?)
+        } else if key == "closing_timeout_ms" {
+            if cfg.closing_timeout_ms is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.closing_timeout_ms = .Some(parse_positive(key, value)?)
+        } else if key == "max_packet" {
+            if cfg.max_packet is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.max_packet = .Some(parse_positive(key, value)?)
+        } else if key == "max_outbox" {
+            if cfg.max_outbox is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.max_outbox = .Some(parse_positive(key, value)?)
+        } else if key == "max_inbox" {
+            if cfg.max_inbox is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.max_inbox = .Some(parse_positive(key, value)?)
+        } else if key == "max_sessions" {
+            if cfg.max_sessions is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.max_sessions = .Some(parse_positive(key, value)?)
+        } else if key == "max_subscriptions" {
+            if cfg.max_subscriptions is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.max_subscriptions = .Some(parse_positive(key, value)?)
+        } else if key == "max_retained" {
+            if cfg.max_retained is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.max_retained = .Some(parse_positive(key, value)?)
+        } else if key == "max_retained_bytes" {
+            if cfg.max_retained_bytes is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.max_retained_bytes = .Some(parse_positive(key, value)?)
+        } else if key == "max_stored_bytes" {
+            if cfg.max_stored_bytes is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.max_stored_bytes = .Some(parse_positive(key, value)?)
+        } else if key == "max_inflight" {
+            if cfg.max_inflight is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.max_inflight = .Some(parse_positive(key, value)?)
+        } else if key == "retry_ms" {
+            if cfg.retry_ms is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.retry_ms = .Some(parse_positive(key, value)?)
+        } else if key == "max_queued_bytes" {
+            if cfg.max_queued_bytes is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.max_queued_bytes = .Some(parse_positive(key, value)?)
+        } else if key == "session_expiry_ms" {
+            if cfg.session_expiry_ms is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.session_expiry_ms = .Some(parse_positive(key, value)?)
+        } else if key == "max_offline_sessions" {
+            if cfg.max_offline_sessions is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.max_offline_sessions = .Some(parse_positive(key, value)?)
+        } else {
+            fail ConfigError { message: "unknown config key: ${key}" }
+        }
+    }
+    cfg
+}
+
+fn parse_config_file(path: str) -> FileConfig needs { std.sys.Fs } fails { ConfigError } {
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path, MAX_CONFIG_FILE)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = bytes_opt else {
+        fail ConfigError { message: "cannot read config ${path}" }
+    }
+    let text_opt: Option<str> = try { .Some(bytes.to_str()?) } catch { std.Malformed { .. } => .None }
+    let .Some(text) = text_opt else {
+        fail ConfigError { message: "invalid UTF-8 in config ${path}" }
+    }
+    parse_config_text(text)?
+}
+
+/// Highest-precedence single value: non-empty env > file > default.
+pub fn pick_u64(file: Option<u64>, env: Option<u64>, fallback: u64) -> u64 {
+    match env {
+        .Some(v) => v,
+        .None => match file {
+            .Some(v) => v,
+            .None => fallback,
+        },
+    }
+}
+
+pub fn pick_str(file: Option<str>, env: Option<str>, fallback: str) -> str {
+    match env {
+        .Some(v) => v.clone(),
+        .None => match file {
+            .Some(v) => v.clone(),
+            .None => fallback.clone(),
+        },
+    }
+}
+
+pub fn pick_bool(file: Option<bool>, env: Option<bool>, fallback: bool) -> bool {
+    match env {
+        .Some(v) => v,
+        .None => match file {
+            .Some(v) => v,
+            .None => fallback,
+        },
+    }
+}
+
+priv fn env_text(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .None => .None,
+        .Some(text) => if text.is_empty() { .None } else { .Some(text) },
+    }
+}
+
+priv fn env_positive_opt(name: str) -> Option<u64> needs { std.sys.Env } fails { ConfigError } {
+    match env_text(name) {
+        .None => .None,
+        .Some(text) => .Some(parse_positive(name, text)?),
+    }
+}
+
+priv fn env_bool_opt(name: str) -> Option<bool> needs { std.sys.Env } fails { ConfigError } {
+    match env_text(name) {
+        .None => .None,
+        .Some(text) => .Some(parse_bool(name, text)?),
+    }
+}
+
+/// Reads defaults, optional `TIO_CONFIG` file and non-empty environment overrides.
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let cfg_path_opt = env_text("TIO_CONFIG")
+    let file = match cfg_path_opt {
+        .Some(path) => parse_config_file(path)?,
+        .None => empty_file_config(),
+    }
+    let base = Limits.standard()
+    let max_packet = pick_u64(file.max_packet, env_positive_opt("TIO_MAX_PACKET")?, base.max_packet)
+    let max_inbox_default = if max_packet > std.u64.MAX - 4104 { std.u64.MAX } else { max_packet + 4104 }
+    let env_inbox = env_positive_opt("TIO_MAX_INBOX")?
+    let max_inbox = match env_inbox {
+        .Some(v) => v,
+        .None => match file.max_inbox {
+            .Some(v) => v,
+            .None => max_inbox_default,
+        },
+    }
+    let limits = Limits {
+        max_packet: max_packet,
+        max_outbox: pick_u64(file.max_outbox, env_positive_opt("TIO_MAX_OUTBOX")?, base.max_outbox),
+        max_inbox: max_inbox,
+        max_sessions: pick_u64(file.max_sessions, env_positive_opt("TIO_MAX_SESSIONS")?, base.max_sessions),
+        max_subscriptions: pick_u64(file.max_subscriptions, env_positive_opt("TIO_MAX_SUBSCRIPTIONS")?, base.max_subscriptions),
+        max_retained: pick_u64(file.max_retained, env_positive_opt("TIO_MAX_RETAINED")?, base.max_retained),
+        max_retained_bytes: pick_u64(file.max_retained_bytes, env_positive_opt("TIO_MAX_RETAINED_BYTES")?, base.max_retained_bytes),
+        max_stored_bytes: pick_u64(file.max_stored_bytes, env_positive_opt("TIO_MAX_STORED_BYTES")?, base.max_stored_bytes),
+        max_inflight: pick_u64(file.max_inflight, env_positive_opt("TIO_MAX_INFLIGHT")?, base.max_inflight),
+        retry_ms: pick_u64(file.retry_ms, env_positive_opt("TIO_RETRY_MS")?, base.retry_ms),
+        max_queued_bytes: pick_u64(file.max_queued_bytes, env_positive_opt("TIO_MAX_QUEUED_BYTES")?, base.max_queued_bytes),
+        session_expiry_ms: pick_u64(file.session_expiry_ms, env_positive_opt("TIO_SESSION_EXPIRY_MS")?, base.session_expiry_ms),
+        max_offline_sessions: pick_u64(file.max_offline_sessions, env_positive_opt("TIO_MAX_OFFLINE_SESSIONS")?, base.max_offline_sessions),
+    }
+    let listen_from_file: std.sys.SocketAddr = match file.listen {
+        .Some(addr) => addr,
+        .None => std.sys.SocketAddr.localhost(1883),
+    }
+    let env_listen: Option<std.sys.SocketAddr> = match env_text("TIO_LISTEN") {
+        .None => .None,
+        .Some(text) => .Some(try {
+            parse_listen(text)?
+        } catch {
+            ConfigError { .. } => fail ConfigError { message: "invalid TIO_LISTEN: ${text}" },
+        }),
+    }
+    let listen = match env_listen {
+        .Some(addr) => addr,
+        .None => listen_from_file,
+    }
+    let port_opt: Option<u16> = match env_text("PORT") {
+        .None => .None,
+        .Some(text) => {
+            let port = try {
+                parse_positive("PORT", text)?
+            } catch {
+                ConfigError { .. } => fail ConfigError { message: "PORT must be 1 to 65535" },
+            }
+            if port > 65535 {
+                fail ConfigError { message: "PORT must be 1 to 65535" }
+            }
+            .Some(port.to_u16())
+        },
+    }
+    let final_listen = match port_opt {
+        .Some(port) => listen.with_port(port),
+        .None => listen,
+    }
+    let data_dir = pick_str(file.data_dir, env_text("TIO_DATA_DIR"), "")
+    let users_file = pick_str(file.users_file, env_text("TIO_USERS_FILE"), "")
+    let acl_file = pick_str(file.acl_file, env_text("TIO_ACL_FILE"), "")
+    let allow_anonymous = pick_bool(file.allow_anonymous, env_bool_opt("TIO_ALLOW_ANONYMOUS")?, false)
+    let closing_timeout_ms = pick_u64(file.closing_timeout_ms, env_positive_opt("TIO_CLOSING_TIMEOUT_MS")?, DEFAULT_CLOSING_TIMEOUT_MS)
+    Config {
+        listen: final_listen,
+        data_dir: data_dir,
+        users_file: users_file,
+        acl_file: acl_file,
+        allow_anonymous: allow_anonymous,
+        closing_timeout_ms: closing_timeout_ms,
+        limits: limits,
+    }
+}
+
+test "config text parses comments, whitespace and all keys" {
+    let text = "# tio config\n\n listen = 0.0.0.0:1884 \nmax_sessions = 3\ndata_dir = /tmp/d\nusers_file = u\nacl_file = a\nallow_anonymous = 1\nclosing_timeout_ms = 250\nmax_packet = 10\nmax_outbox = 20\nmax_inbox = 30\nmax_subscriptions = 40\nmax_retained = 50\nmax_retained_bytes = 60\nmax_stored_bytes = 70\nmax_inflight = 80\nretry_ms = 90\nmax_queued_bytes = 100\nsession_expiry_ms = 110\nmax_offline_sessions = 120\n"
+    let c = parse_config_text(text)?
+    if c.listen is .Some(addr) {
+        assert std.sys.SocketAddr.text(addr) == "0.0.0.0:1884"
+    } else {
+        assert false
+    }
+    assert (c.max_sessions ?? 0u64) == 3 && (c.closing_timeout_ms ?? 0u64) == 250
+    assert (c.data_dir ?? "") == "/tmp/d" && (c.users_file ?? "") == "u" && (c.acl_file ?? "") == "a"
+    assert (c.allow_anonymous ?? false) == true
+    assert (c.max_packet ?? 0u64) == 10 && (c.max_outbox ?? 0u64) == 20 && (c.max_inbox ?? 0u64) == 30
+    assert (c.max_subscriptions ?? 0u64) == 40 && (c.max_retained ?? 0u64) == 50 && (c.max_retained_bytes ?? 0u64) == 60
+    assert (c.max_stored_bytes ?? 0u64) == 70 && (c.max_inflight ?? 0u64) == 80 && (c.retry_ms ?? 0u64) == 90
+    assert (c.max_queued_bytes ?? 0u64) == 100 && (c.session_expiry_ms ?? 0u64) == 110 && (c.max_offline_sessions ?? 0u64) == 120
+}
+
+test "config text rejects unknown, malformed, duplicate and bad values" {
+    let bad: Vec<str> = [
+        "nonsense_key = 1\n",
+        "listen 127.0.0.1:1883\n",
+        "= 1\n",
+        "max_sessions =\n",
+        "listen = nope\n",
+        "listen = 127.0.0.1:0\n",
+        "listen = 127.0.0.1:70000\n",
+        "listen = [::1]:0\n",
+        "max_sessions = abc\n",
+        "max_sessions = 0\n",
+        "max_sessions = 999999999999999999999999\n",
+        "allow_anonymous = 2\n",
+        "closing_timeout_ms = 0\n",
+        "max_sessions = 2\nmax_sessions = 3\n",
+    ]
+    for i in 0..bad.len() {
+        let ok = try { let _c = parse_config_text(bad[i])?; true } catch { ConfigError { .. } => false }
+        assert !ok
+    }
+}
+
+test "listen parsing accepts ipv4 and bracketed ipv6 literals" {
+    let v4 = parse_listen("127.0.0.1:1883")?
+    assert std.sys.SocketAddr.text(v4) == "127.0.0.1:1883"
+    let any = parse_listen("0.0.0.0:65535")?
+    assert std.sys.SocketAddr.port(any) == 65535
+    let v6 = parse_listen("[::1]:1883")?
+    assert std.sys.SocketAddr.is_v6(v6) && std.sys.SocketAddr.port(v6) == 1883
+    let bad: Vec<str> = ["not-an-addr", "127.0.0.1", "127.0.0.1:0", "[::1]", "localhost:1883", "[nope]:1883"]
+    for i in 0..bad.len() {
+        let ok = try { let _a = parse_listen(bad[i])?; true } catch { ConfigError { .. } => false }
+        assert !ok
+    }
+}
+
+test "precedence picks env, then file, then default" {
+    assert pick_u64(.Some(1), .Some(2), 9) == 2
+    assert pick_u64(.Some(1), .None, 9) == 1
+    assert pick_u64(.None, .None, 9) == 9
+    assert pick_bool(.Some(true), .Some(false), true) == false
+    assert pick_bool(.None, .None, true) == true
+}
