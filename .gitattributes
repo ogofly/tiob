@@ -1,1 +1,4 @@
 * text=auto eol=lf
+
+# OASIS spec copies must stay byte-exact (SHA256SUMS)
+docs/spec/** -text
