@@ -2,5 +2,5 @@
 # Single entry point for the current verification gates.
 set -eu
 cd "$(dirname "$0")/.."
-scripts/verify-p1e.sh
+scripts/verify-p1f.sh
 echo "ok: verify-all"

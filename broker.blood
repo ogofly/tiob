@@ -17,6 +17,11 @@ pub const MAX_QUEUED_BYTES: u64 = 1048576
 pub const SESSION_EXPIRY_MS: u64 = 86400000
 pub const MAX_OFFLINE_SESSIONS: u64 = 10000
 
+/// Kernel work budget: complete packets handled per `receive`/`service` call for one session.
+pub const WORK_PACKETS: u64 = 64
+/// Retained replay batch: messages enqueued per batch before yielding to the runtime.
+pub const REPLAY_BATCH: u64 = 32
+
 /// Kernel limits, set by the runtime at construction.
 pub struct Limits {
     pub max_packet: u64
@@ -127,6 +132,16 @@ pub struct Message {
     pub payload: Vec<u8>,
 }
 
+/// One pending retained replay task: matched retained messages snapshotted as message refs
+/// at SUBSCRIBE time, delivered in order (filter order, then retained seq order).
+pub struct ReplayTask {
+    pub filter: str
+    pub granted: u8
+    pub msgs: Vec<u64>
+    pub qoses: Vec<u8>
+    pub pos: u64
+}
+
 /// One client's protocol state plus its byte buffers.
 pub struct Session {
     /// Connection handle while an active connection is attached; 0 when offline.
@@ -159,6 +174,10 @@ pub struct Session {
     pub pending_in: Vec<PendingIn>,
     /// Sum of logical bytes of `waiting` entries.
     pub waiting_bytes: u64,
+    /// Pending retained replay batches (message refs owned until emitted or cleared).
+    pub replay: Vec<ReplayTask>,
+    /// True between the outbox high-water pause and draining back to the low-water mark.
+    pub backpressured: bool,
     pub keepalive: u16,
     pub last_packet_at: u64,
     /// Kernel asks the runtime to close after flushing what is queued.
@@ -338,6 +357,8 @@ priv fn empty_session() -> Session {
         waiting: Vec.new(),
         pending_in: Vec.new(),
         waiting_bytes: 0,
+        replay: Vec.new(),
+        backpressured: false,
         keepalive: 0,
         last_packet_at: 0,
         closing: false,
@@ -390,6 +411,8 @@ pub fn open(mut b: Broker, handle: u64, now: u64) -> bool {
         waiting: Vec.new(),
         pending_in: Vec.new(),
         waiting_bytes: 0,
+        replay: Vec.new(),
+        backpressured: false,
         keepalive: 0,
         last_packet_at: now,
         closing: false,
@@ -423,7 +446,100 @@ pub fn is_closing(b: Broker, handle: u64) -> bool {
     b.sessions[slot].closing
 }
 
-/// Feeds received bytes for `handle`; processes every complete packet in order.
+/// Outbox high-water mark (~3/4 of `max_outbox`): pending output at or above it pauses reads.
+pub fn outbox_high(l: Limits) -> u64 {
+    l.max_outbox - l.max_outbox / 4
+}
+
+/// Outbox low-water mark (`max_outbox / 2`): draining to it or below resumes reads.
+pub fn outbox_low(l: Limits) -> u64 {
+    l.max_outbox / 2
+}
+
+/// True when the runtime may keep reading this connection: the session is live, not closing
+/// and not paused on its outbox high-water mark.
+pub fn should_read(b: Broker, handle: u64) -> bool {
+    let .Some(slot) = find_slot(b, handle) else { return false }
+    if slot >= b.sessions.len() || !b.sessions[slot].alive {
+        return false
+    }
+    let s = b.sessions[slot]
+    !s.closing && !s.offline && !s.backpressured
+}
+
+priv fn inbox_has_frame(s: Session, max_packet: u64) -> bool {
+    if s.inbox.is_empty() {
+        return false
+    }
+    match peek_frame(s.inbox.view_of(), max_packet) {
+        .NeedMore => false,
+        _ => true,
+    }
+}
+
+/// True when this session has a complete buffered packet or a replay item that can be emitted
+/// right now (paused/backpressured sessions wait for the runtime to drain instead).
+pub fn has_work_for(b: Broker, handle: u64) -> bool {
+    let .Some(slot) = find_slot(b, handle) else { return false }
+    if slot >= b.sessions.len() || !b.sessions[slot].alive {
+        return false
+    }
+    let s = b.sessions[slot]
+    if s.closing || s.offline || s.backpressured {
+        return false
+    }
+    if inbox_has_frame(s, b.limits.max_packet) {
+        return true
+    }
+    replay_ready(b, s)
+}
+
+/// True when any session has buffered work the kernel can advance now.
+pub fn has_work(b: Broker) -> bool {
+    let max_packet = b.limits.max_packet
+    for slot in 0..b.sessions.len() {
+        if !b.sessions[slot].alive || b.sessions[slot].offline || b.sessions[slot].closing {
+            continue
+        }
+        if b.sessions[slot].handle == 0 || b.sessions[slot].backpressured {
+            continue
+        }
+        if inbox_has_frame(b.sessions[slot], max_packet) || replay_ready(b, b.sessions[slot]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Advances every session by at most one bounded work chunk (64 packets and one retained
+/// replay batch), so backlogged sessions take turns across runtime poll rounds.
+pub fn service(mut b: Broker, now: u64) {
+    let total = b.sessions.len()
+    for slot in 0..total {
+        if slot >= b.sessions.len() || !b.sessions[slot].alive {
+            continue
+        }
+        if b.sessions[slot].offline || b.sessions[slot].closing || b.sessions[slot].handle == 0 {
+            continue
+        }
+        let s = take_slot(mut b, slot)
+        let handled: u64 = 0
+        if !s.closing && !s.backpressured {
+            handled = process_inbox_budget(mut b, mut s, slot, now, WORK_PACKETS)
+        }
+        if !s.closing && !s.backpressured {
+            let _ = replay_batch(mut b, mut s, slot, now, REPLAY_BATCH)
+        }
+        if handled > 0 {
+            schedule_keepalive(mut b, mut s, slot)
+        }
+        put_slot(mut b, slot, move s)
+    }
+    clean_timers(mut b)
+}
+
+/// Feeds received bytes for `handle`; processes complete packets in order up to the per-call
+/// work budget, leaving any excess in the inbox for `service`.
 pub fn receive(mut b: Broker, handle: u64, data: [u8], now: u64) {
     let .Some(slot) = find_slot(b, handle) else { return }
     let s = take_slot(mut b, slot)
@@ -435,7 +551,7 @@ pub fn receive(mut b: Broker, handle: u64, data: [u8], now: u64) {
     if s.inbox.len() > b.limits.max_inbox {
         s.closing = true
     } else {
-        process_inbox(mut b, mut s, slot, now)
+        let _ = process_inbox_budget(mut b, mut s, slot, now, WORK_PACKETS)
     }
     schedule_keepalive(mut b, mut s, slot)
     put_slot(mut b, slot, move s)
@@ -512,6 +628,8 @@ priv fn clear_connection_output(mut b: Broker, mut s: Session) {
     s.outbox_qos1 = 0
     s.inflight_out = 0
     s.inflight_qos1 = 0
+    s.backpressured = false
+    release_replay(mut b, mut s)
     let old_inbox = std.mem.replace(mut s.inbox, std.bytes.Bytes.new())
     let _ = old_inbox
 }
@@ -630,6 +748,7 @@ priv fn remove_session_at(mut b: Broker, slot: u64) -> Option<Session> {
         let item = s.pending_in[i]
         release_message(mut b, item.msg)
     }
+    release_replay(mut b, mut s)
     s.inflight.clear()
     s.waiting.clear()
     s.pending_in.clear()
@@ -737,6 +856,10 @@ pub fn wrote(mut b: Broker, handle: u64, n: u64, now: u64) {
     } else {
         b.stored = 0
     }
+    let pending = b.sessions[slot].outbox_len + b.sessions[slot].inflight_out
+    if b.sessions[slot].backpressured && pending <= outbox_low(b.limits) {
+        b.sessions[slot].backpressured = false
+    }
 }
 
 // ---- outbox frames and message slab ----
@@ -761,10 +884,20 @@ priv fn publish_qos_frame_len(topic_len: u64, payload_len: u64) -> u64 {
     1 + varint_len(rem) + rem
 }
 
-priv fn cap(mut s: Session, max_outbox: u64) {
-    if s.outbox_len + s.inflight_out > max_outbox {
+priv fn update_pressure(mut s: Session, l: Limits) {
+    let pending = s.outbox_len + s.inflight_out
+    if !s.backpressured && pending >= outbox_high(l) {
+        s.backpressured = true
+    } else if s.backpressured && pending <= outbox_low(l) {
+        s.backpressured = false
+    }
+}
+
+priv fn cap(mut s: Session, l: Limits) {
+    if s.outbox_len + s.inflight_out > l.max_outbox {
         s.closing = true
     }
+    update_pressure(mut s, l)
 }
 
 priv fn queue_control(mut b: Broker, mut s: Session, move frame: std.bytes.Bytes) {
@@ -772,7 +905,7 @@ priv fn queue_control(mut b: Broker, mut s: Session, move frame: std.bytes.Bytes
     s.outbox.push(OutItem.Control { bytes: move frame })
     s.outbox_len += n
     b.stored += n
-    cap(mut s, b.limits.max_outbox)
+    cap(mut s, b.limits)
 }
 
 priv fn queue_connack(mut b: Broker, mut s: Session, present: bool, code: u8) {
@@ -846,7 +979,7 @@ priv fn emit_msg_checked(mut b: Broker, mut s: Session, msg_id: u64, retain: boo
     b.stored += flen
     let refs = b.messages[msg_id].refs
     b.messages[msg_id].refs = refs + 1
-    cap(mut s, b.limits.max_outbox)
+    cap(mut s, b.limits)
 }
 
 priv fn find_inflight(s: Session, pid: u16) -> Option<u64> {
@@ -900,7 +1033,7 @@ priv fn push_qos_frame(mut b: Broker, mut s: Session, msg: u64, retain: bool, pi
     s.outbox.push(OutItem.Qos { msg: msg, retain: retain, pid: pid, dup: dup, qos: qos })
     s.outbox_len += flen
     s.outbox_qos1 += flen
-    cap(mut s, b.limits.max_outbox)
+    cap(mut s, b.limits)
 }
 
 priv fn sat_add(a: u64, b: u64) -> u64 {
@@ -1529,32 +1662,169 @@ priv fn ret_match_entries(b: Broker, filter: str) -> Vec<u64> {
     sorted
 }
 
-priv fn replay_retained(mut b: Broker, mut s: Session, slot: u64, filter: str, granted: u8, now: u64) {
-    if s.closing {
+/// Releases every message ref still held by pending retained replay tasks.
+priv fn release_replay(mut b: Broker, mut s: Session) {
+    for i in 0..s.replay.len() {
+        let pos = s.replay[i].pos
+        let n = s.replay[i].msgs.len()
+        let j = pos
+        while j < n {
+            release_message(mut b, s.replay[i].msgs[j])
+            j += 1
+        }
+    }
+    s.replay.clear()
+}
+
+/// Cancels pending retained replay tasks for one unsubscribed filter, releasing their refs.
+priv fn release_replay_filter(mut b: Broker, mut s: Session, filter: str) {
+    let i = 0
+    while i < s.replay.len() {
+        if s.replay[i].filter == filter {
+            let gone = s.replay.try_remove(i)
+            match gone {
+                .Some(task) => {
+                    let pos = task.pos
+                    let n = task.msgs.len()
+                    let j = pos
+                    while j < n {
+                        release_message(mut b, task.msgs[j])
+                        j += 1
+                    }
+                },
+                .None => (),
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Snapshots all retained messages matching `filter` as message refs in delivery order.
+// shortcut: each accepted filter snapshots its own copies of matched payloads; bound memory if
+// many overlapping filters over a large retained store ever matter.
+priv fn enqueue_retained_replay(mut b: Broker, mut s: Session, filter: str, granted: u8) {
+    let ids = ret_match_entries(b, filter)
+    if ids.is_empty() {
         return
     }
-    let ids = ret_match_entries(b, filter)
+    let msgs: Vec<u64> = Vec.with_capacity(ids.len())
+    let qoses: Vec<u8> = Vec.with_capacity(ids.len())
     for i in 0..ids.len() {
-        if s.closing {
-            break
-        }
         let id = ids[i]
         let topic = b.retained[id].topic.clone()
         let payload = b.retained[id].payload.clone()
-        let stored_qos = b.retained[id].qos
-        let delivery_qos = if stored_qos < granted { stored_qos } else { granted }
+        let qos = b.retained[id].qos
         let msg = alloc_message(mut b, move topic, move payload)
+        msgs.push(msg)
+        qoses.push(qos)
+    }
+    s.replay.push(ReplayTask { filter: filter.clone(), granted: granted, msgs: msgs, qoses: qoses, pos: 0 })
+}
+
+/// True when the head pending retained replay item can be enqueued without crossing the
+/// outbox high-water mark, `max_outbox`, or the QoS 1/2 retained waiting-byte bound.
+priv fn replay_ready(b: Broker, s: Session) -> bool {
+    if s.closing || s.backpressured || s.replay.is_empty() {
+        return false
+    }
+    let pending = s.outbox_len + s.inflight_out
+    if pending >= outbox_high(b.limits) {
+        return false
+    }
+    let pos = s.replay[0].pos
+    let n = s.replay[0].msgs.len()
+    if pos >= n {
+        return true
+    }
+    let msg = s.replay[0].msgs[pos]
+    if msg >= b.messages.len() || !b.messages[msg].alive {
+        return true
+    }
+    let stored_qos = s.replay[0].qoses[pos]
+    let granted = s.replay[0].granted
+    let delivery_qos = if stored_qos < granted { stored_qos } else { granted }
+    let tlen = b.messages[msg].topic.len()
+    let plen = b.messages[msg].payload.len()
+    if delivery_qos == 0 {
+        let flen = publish_frame_len(tlen, plen)
+        if flen > b.limits.max_outbox {
+            return true
+        }
+        return pending + flen <= b.limits.max_outbox
+    }
+    let logical = publish_qos_frame_len(tlen, plen)
+    if logical > b.limits.max_outbox {
+        return true
+    }
+    let direct = s.waiting.is_empty() && s.inflight.len() < b.limits.max_inflight
+    if direct {
+        return pending + logical <= b.limits.max_outbox
+    }
+    return s.waiting_bytes + logical <= b.limits.max_outbox
+}
+
+/// Emits up to `budget` retained replay messages through the normal emit paths, stopping at
+/// the outbox high-water mark or when the next item would not fit (deferred, never closing).
+priv fn replay_batch(mut b: Broker, mut s: Session, slot: u64, now: u64, budget: u64) -> u64 {
+    let emitted: u64 = 0
+    while emitted < budget {
+        if s.closing || s.backpressured || s.replay.is_empty() {
+            break
+        }
+        if s.replay[0].pos >= s.replay[0].msgs.len() {
+            let _gone = s.replay.try_remove(0)
+            continue
+        }
+        let pending = s.outbox_len + s.inflight_out
+        if pending >= outbox_high(b.limits) {
+            break
+        }
+        let pos = s.replay[0].pos
+        let msg = s.replay[0].msgs[pos]
+        if msg >= b.messages.len() || !b.messages[msg].alive {
+            s.replay[0].pos = pos + 1
+            continue
+        }
+        let stored_qos = s.replay[0].qoses[pos]
+        let granted = s.replay[0].granted
+        let delivery_qos = if stored_qos < granted { stored_qos } else { granted }
+        let tlen = b.messages[msg].topic.len()
+        let plen = b.messages[msg].payload.len()
         if delivery_qos == 0 {
+            let flen = publish_frame_len(tlen, plen)
+            if flen > b.limits.max_outbox {
+                s.closing = true
+                break
+            }
+            if pending + flen > b.limits.max_outbox {
+                break
+            }
             emit_msg_checked(mut b, mut s, msg, true, false)
         } else {
-            emit_qos(mut b, mut s, slot, msg, true, delivery_qos, false, now)
-            // Retained replay is exempt from max_stored_bytes; bound waiting for QoS 1/2 by max_outbox.
-            if s.waiting_bytes > b.limits.max_outbox {
+            let logical = publish_qos_frame_len(tlen, plen)
+            if logical > b.limits.max_outbox {
                 s.closing = true
+                break
             }
+            let direct = s.waiting.is_empty() && s.inflight.len() < b.limits.max_inflight
+            if direct {
+                if pending + logical > b.limits.max_outbox {
+                    break
+                }
+            } else if s.waiting_bytes + logical > b.limits.max_outbox {
+                break
+            }
+            emit_qos(mut b, mut s, slot, msg, true, delivery_qos, false, now)
         }
         release_message(mut b, msg)
+        s.replay[0].pos = pos + 1
+        if s.replay[0].pos >= s.replay[0].msgs.len() {
+            let _done = s.replay.try_remove(0)
+        }
+        emitted += 1
     }
+    emitted
 }
 
 // ---- routing and timers ----
@@ -1924,10 +2194,11 @@ priv fn resend_inflight_and_promote(mut b: Broker, mut s: Session, slot: u64, no
     promote_waiting(mut b, mut s, slot, now)
 }
 
-priv fn process_inbox(mut b: Broker, mut s: Session, slot: u64, now: u64) {
+priv fn process_inbox_budget(mut b: Broker, mut s: Session, slot: u64, now: u64, limit: u64) -> u64 {
     let max_packet = b.limits.max_packet
+    let done: u64 = 0
     loop {
-        if s.closing {
+        if s.closing || s.backpressured || done >= limit {
             break
         }
         match peek_frame(s.inbox.view_of(), max_packet) {
@@ -1950,6 +2221,7 @@ priv fn process_inbox(mut b: Broker, mut s: Session, slot: u64, now: u64) {
                     .Ok { packet } => {
                         s.last_packet_at = now
                         handle_packet(mut b, mut s, slot, move packet, now)
+                        done += 1
                     },
                     .Malformed => {
                         s.closing = true
@@ -1966,10 +2238,10 @@ priv fn process_inbox(mut b: Broker, mut s: Session, slot: u64, now: u64) {
             },
         }
     }
+    done
 }
 
 priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Packet, now: u64) {
-    let max_outbox = b.limits.max_outbox
     match move packet {
         .Connect { client_id, clean, will, keepalive } => {
             if s.connected {
@@ -2131,15 +2403,20 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                 codes.push(grant)
             }
             queue_suback(mut b, mut s, pkid, codes.view_of())
-            for i in 0..accepted.len() {
-                if s.closing {
-                    break
+            if !s.closing {
+                for i in 0..accepted.len() {
+                    if s.closing {
+                        break
+                    }
+                    let filter = accepted[i].clone()
+                    let granted = accepted_qos[i]
+                    enqueue_retained_replay(mut b, mut s, filter, granted)
                 }
-                let filter = accepted[i].clone()
-                let granted = accepted_qos[i]
-                replay_retained(mut b, mut s, slot, filter, granted, now)
+                if !s.closing && !s.backpressured {
+                    let _ = replay_batch(mut b, mut s, slot, now, REPLAY_BATCH)
+                }
             }
-            cap(mut s, max_outbox)
+            cap(mut s, b.limits)
         },
         .Unsubscribe { pkid, filters } => {
             if !s.connected {
@@ -2151,6 +2428,7 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                 let removed = remove_filter_and_grant(mut s, filters[i])
                 if removed {
                     sub_remove(mut b, slot, filters[i])
+                    release_replay_filter(mut b, mut s, filters[i])
                     if b.sub_count > 0 {
                         b.sub_count -= 1
                     }
@@ -2559,6 +2837,7 @@ test "ping and unsplit packets across feeds" {
 }
 
 test "outbox cap counts bytes not yet reported written" {
+    // max_outbox 16: high 12, low 8. A 13-byte self PUBLISH fills the high-water mark.
     let b = Broker.new(Limits { max_packet: MAX_PACKET, max_outbox: 16, max_inbox: MAX_PACKET + 4096 + 8, ..Limits.standard() }, test_seed())
     assert open(mut b, 1, 0)
     receive(mut b, 1, connect_pkt("c1"), 0)
@@ -2567,14 +2846,33 @@ test "outbox cap counts bytes not yet reported written" {
     receive(mut b, 1, subscribe_pkt(1, "a", 0), 0)
     let suback = take_out(mut b, 1)
     wrote(mut b, 1, suback.len(), 0)
-    // 13-byte PUBLISH fits; a second one exceeds 16 bytes and closes the session.
     receive(mut b, 1, publish_pkt("a", "12345678"), 0)
     assert !is_closing(b, 1)
     let first = take_out(mut b, 1)
     assert first.len() == 13
-    // Not reporting the write makes the inflight bytes count against the cap.
+    // Not reporting the write keeps 13 inflight bytes, above high (12): reads pause.
+    assert !should_read(b, 1)
+    // A buffered request is not processed while paused; it stays in the inbox.
     receive(mut b, 1, publish_pkt("a", "12345678"), 0)
-    assert is_closing(b, 1)
+    assert !is_closing(b, 1) && !has_work(b) && take_out(mut b, 1).is_empty()
+    // Draining below low clears the pause and service handles the buffered request.
+    wrote(mut b, 1, 13, 0)
+    assert should_read(b, 1) && has_work(b)
+    service(mut b, 0)
+    let second = take_out(mut b, 1)
+    assert second.len() == 13 && !is_closing(b, 1)
+    wrote(mut b, 1, 13, 0)
+
+    // Real-time routed publishes still follow the old max_outbox overflow rule: closing.
+    let c = Broker.new(Limits { max_packet: MAX_PACKET, max_outbox: 16, max_inbox: MAX_PACKET + 4096 + 8, ..Limits.standard() }, test_seed())
+    open_connected(mut c, 1, "sub")
+    receive(mut c, 1, subscribe_pkt(1, "t", 0), 0)
+    let _ = drain_out(mut c, 1)
+    open_connected(mut c, 2, "pub")
+    receive(mut c, 2, publish_pkt("t", "12345678"), 0) // 13-byte frame, at high
+    assert !is_closing(c, 1) && !should_read(c, 1)
+    receive(mut c, 2, publish_pkt("t", "12345678"), 0) // 26 > 16 -> closing
+    assert is_closing(c, 1)
 }
 
 priv fn new_broker() -> Broker {
@@ -3028,8 +3326,9 @@ test "partial bytes do not reset keepalive; only complete packets do" {
     assert !has(b, 1)
 }
 
-test "retained replay stops appending once the outbox limit is exceeded" {
-    let b = Broker.new(Limits { max_packet: MAX_PACKET, max_outbox: 24, max_inbox: MAX_PACKET + 4096 + 8, ..Limits.standard() }, test_seed())
+test "retained replay pauses at the outbox high-water mark, drains and completes" {
+    // max_outbox 20: high 15, low 10. SUBACK 5 + one 12-byte retained frame = 17 (>= high, <= 20).
+    let b = Broker.new(Limits { max_packet: MAX_PACKET, max_outbox: 20, max_inbox: MAX_PACKET + 4096 + 8, ..Limits.standard() }, test_seed())
     assert open(mut b, 1, 0)
     receive(mut b, 1, connect_pkt("pub"), 0)
     let _ = take_out(mut b, 1)
@@ -3040,12 +3339,37 @@ test "retained replay stops appending once the outbox limit is exceeded" {
 
     assert open(mut b, 2, 0)
     receive(mut b, 2, connect_pkt("sub"), 0)
-    let _ = take_out(mut b, 2)
+    let conn = take_out(mut b, 2)
+    wrote(mut b, 2, conn.len(), 0)
     receive(mut b, 2, subscribe_pkt(1, "r/#", 0), 0)
-    assert is_closing(b, 2)
-    let out = take_out(mut b, 2)
-    // SUBACK (5 bytes) + first retained (16 bytes) fits; the second pushes it over 24.
-    assert out.len() > 24 && out.len() <= 24 + 16
+    assert !is_closing(b, 2)
+    // Paused at the high-water mark after SUBACK + first retained; no closing, no overflow.
+    assert !should_read(b, 2) && !has_work(b)
+    assert b.sessions[1].outbox_len + b.sessions[1].inflight_out == 17
+    let first = take_out(mut b, 2)
+    assert first.len() == 17
+    assert !is_closing(b, 2) && b.sessions[1].outbox_len + b.sessions[1].inflight_out == 17
+    wrote(mut b, 2, first.len(), 0)
+    assert should_read(b, 2)
+
+    let total: u64 = first.len()
+    let mut_done: u64 = 0
+    while has_work(b) && mut_done < 16 {
+        service(mut b, 0)
+        let out = take_out(mut b, 2)
+        assert !out.is_empty()
+        assert !is_closing(b, 2)
+        assert b.sessions[1].outbox_len + b.sessions[1].inflight_out <= 20
+        wrote(mut b, 2, out.len(), 0)
+        total += out.len()
+        mut_done += 1
+    }
+    assert !is_closing(b, 2)
+    assert !has_work(b)
+    // SUBACK 5 + five 12-byte retained PUBLISH frames.
+    assert total == 5 + 5 * 12
+    assert b.sessions[1].outbox_len + b.sessions[1].inflight_out == 0
+    assert should_read(b, 2)
 }
 
 test "will fires on a protocol error, not on errors before CONNECT" {
@@ -3770,16 +4094,25 @@ test "exact filter retained replay is exempt from stored cap but still bounded b
     assert out.view_of().eq(want.view_of())
     assert stored_bytes(b) == 7 && !is_closing(b, 2)
 
-    // The same replay still closes when it exceeds max_outbox.
+    // The same replay is paced under max_outbox instead of closing the subscriber.
     let olim = Limits { max_outbox: 10, ..Limits.standard() }
     let c = Broker.new(olim, test_seed())
     open_connected(mut c, 1, "p")
     receive(mut c, 1, publish_retain_pkt("t", "abc", true), 0)
     open_connected(mut c, 2, "s")
     receive(mut c, 2, subscribe_pkt(2, "t", 0), 0)
-    assert is_closing(c, 2)
+    assert !is_closing(c, 2)
     let out2 = take_out(mut c, 2)
-    assert out2.len() == 13 // SUBACK 5 + retained PUBLISH 8 appended before max_outbox closes
+    assert out2.len() == 5 // SUBACK fits; the 8-byte PUBLISH waits for the outbox to drain
+    wrote(mut c, 2, out2.len(), 0)
+    assert has_work(c)
+    service(mut c, 0)
+    let out3 = take_out(mut c, 2)
+    let want3 = std.bytes.Bytes.new()
+    push_publish(mut want3, "t", b"abc", true)
+    assert out3.view_of().eq(want3.view_of())
+    wrote(mut c, 2, out3.len(), 0)
+    assert !is_closing(c, 2) && !has_work(c)
 }
 
 // ---- P1c QoS 1 tests ----
@@ -5725,4 +6058,399 @@ test "qos2 retransmissions obey max_outbox for PUBLISH and PUBREL" {
     assert is_closing(c, 1)
     let rels = take_out(mut c, 1)
     assert rels.len() == 8
+}
+
+// ---- P1f pacing, backpressure and fairness tests ----
+
+priv fn alive_messages(b: Broker) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.messages.len() {
+        if b.messages[i].alive {
+            n += 1
+        }
+    }
+    n
+}
+
+test "outbox high and low water marks gate reads with hysteresis" {
+    let l = Limits { max_outbox: 100, ..Limits.standard() }
+    assert outbox_high(l) == 75 && outbox_low(l) == 50
+    let b = Broker.new(l, test_seed())
+    open_connected(mut b, 1, "c")
+    receive(mut b, 1, subscribe_pkt(1, "t", 0), 0)
+    let _ = drain_out(mut b, 1)
+    // 5 + 71 payload = 76-byte self PUBLISH frame: at high (75), below max (100).
+    receive(mut b, 1, publish_pkt("t", "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345678"), 0)
+    assert !is_closing(b, 1) && !should_read(b, 1)
+    let out = take_out(mut b, 1)
+    assert out.len() == 76 && !should_read(b, 1)
+    wrote(mut b, 1, 1, 0) // 75: still above low
+    assert !should_read(b, 1)
+    wrote(mut b, 1, 24, 0) // 51: still above low (50)
+    assert !should_read(b, 1)
+    wrote(mut b, 1, 1, 0) // 50: resumes at low
+    assert should_read(b, 1) && !is_closing(b, 1)
+}
+
+test "receive handles a bounded number of packets per call and service drains the inbox" {
+    let b = new_broker()
+    open_connected(mut b, 1, "c")
+    let burst = std.bytes.Bytes.with_capacity(400)
+    for _ in 0..200 {
+        burst.push_byte(0xC0)
+        burst.push_byte(0)
+    }
+    receive(mut b, 1, burst.view_of(), 0)
+    let out = drain_out(mut b, 1)
+    assert out.len() == WORK_PACKETS * 2
+    assert b.sessions[0].inbox.len() == (200 - WORK_PACKETS) * 2
+    assert has_work(b) && has_work_for(b, 1)
+    service(mut b, 0)
+    let out2 = drain_out(mut b, 1)
+    assert out2.len() == WORK_PACKETS * 2
+    assert b.sessions[0].inbox.len() == (200 - 2 * WORK_PACKETS) * 2
+    let pongs: u64 = out.len() + out2.len()
+    let rounds: u64 = 0
+    while has_work(b) && rounds < 16 {
+        service(mut b, 0)
+        let more = drain_out(mut b, 1)
+        assert more.len() <= WORK_PACKETS * 2
+        pongs += more.len()
+        rounds += 1
+    }
+    assert !has_work(b) && b.sessions[0].inbox.is_empty()
+    assert pongs == 200 * 2
+}
+
+test "service advances backlogged sessions in bounded alternating chunks" {
+    let b = new_broker()
+    open_connected(mut b, 1, "a")
+    open_connected(mut b, 2, "b")
+    let burst = std.bytes.Bytes.with_capacity(320)
+    for _ in 0..150 {
+        burst.push_byte(0xC0)
+        burst.push_byte(0)
+    }
+    receive(mut b, 1, burst.view_of(), 0)
+    receive(mut b, 2, burst.view_of(), 0)
+    let _ = drain_out(mut b, 1)
+    let _ = drain_out(mut b, 2)
+    assert b.sessions[0].inbox.len() == (150 - WORK_PACKETS) * 2
+    assert b.sessions[1].inbox.len() == (150 - WORK_PACKETS) * 2
+    assert has_work(b)
+    service(mut b, 0)
+    // Both sessions advance one bounded chunk in the same call; neither drains alone first.
+    assert b.sessions[0].inbox.len() == (150 - 2 * WORK_PACKETS) * 2
+    assert b.sessions[1].inbox.len() == (150 - 2 * WORK_PACKETS) * 2
+    let a1 = drain_out(mut b, 1)
+    let b1 = drain_out(mut b, 2)
+    assert a1.len() == WORK_PACKETS * 2 && b1.len() == WORK_PACKETS * 2
+    service(mut b, 0)
+    assert b.sessions[0].inbox.is_empty() && b.sessions[1].inbox.is_empty()
+    assert !has_work(b)
+    assert drain_out(mut b, 1).len() == (150 - 2 * WORK_PACKETS) * 2
+    assert drain_out(mut b, 2).len() == (150 - 2 * WORK_PACKETS) * 2
+}
+
+test "ping flood pauses at high water, answers all pings and never exceeds max_outbox" {
+    let lim = Limits { max_outbox: 128, ..Limits.standard() } // high 96, low 64
+    let b = Broker.new(lim, test_seed())
+    assert outbox_high(lim) == 96 && outbox_low(lim) == 64
+    open_connected(mut b, 1, "flood")
+    let n: u64 = 1500
+    let burst = std.bytes.Bytes.with_capacity(n * 2)
+    for _ in 0..n {
+        burst.push_byte(0xC0)
+        burst.push_byte(0)
+    }
+    receive(mut b, 1, burst.view_of(), 0)
+    assert !is_closing(b, 1) && !should_read(b, 1)
+    assert b.sessions[0].outbox_len + b.sessions[0].inflight_out <= 128
+    let got: u64 = 0
+    let rounds: u64 = 0
+    loop {
+        let out = take_out(mut b, 1)
+        if !out.is_empty() {
+            assert out.len() % 2 == 0
+            got += out.len() / 2
+            wrote(mut b, 1, out.len(), 0)
+        }
+        assert !is_closing(b, 1)
+        assert b.sessions[0].outbox_len + b.sessions[0].inflight_out <= 128
+        if has_work(b) {
+            service(mut b, 0)
+            rounds += 1
+            assert rounds < 1000
+        } else {
+            let pending = b.sessions[0].outbox_len + b.sessions[0].inflight_out
+            if pending == 0 && b.sessions[0].inbox.is_empty() {
+                break
+            }
+        }
+    }
+    assert got == n
+    assert should_read(b, 1) && !has_work(b)
+    assert b.sessions[0].inbox.is_empty()
+}
+
+test "timer deadline coexists with buffered work service" {
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_ka_pkt("k", 10), 0)
+    let _ = drain_out(mut b, 1)
+    assert deadline(mut b) == 15000
+    let burst = std.bytes.Bytes.with_capacity(400)
+    for _ in 0..200 {
+        burst.push_byte(0xC0)
+        burst.push_byte(0)
+    }
+    receive(mut b, 1, burst.view_of(), 0)
+    assert deadline(mut b) == 15000 && has_work(b)
+    let rounds: u64 = 0
+    while has_work(b) && rounds < 16 {
+        service(mut b, 2000)
+        let _ = drain_out(mut b, 1)
+        rounds += 1
+    }
+    assert !has_work(b)
+    // Remaining buffered pings were processed at 2000, refreshing keepalive to 17000.
+    assert deadline(mut b) == 17000
+    tick(mut b, 16999)
+    assert has(b, 1)
+    tick(mut b, 17000)
+    assert !has(b, 1)
+}
+
+test "retained replay keeps multi-filter order while batching across drains" {
+    let lim = Limits { max_outbox: 40, max_retained: 100, max_retained_bytes: 1000, ..Limits.standard() }
+    let b = Broker.new(lim, test_seed())
+    open_connected(mut b, 1, "p")
+    receive(mut b, 1, publish_retain_pkt("a/1", "1", true), 0)
+    receive(mut b, 1, publish_retain_pkt("a/2", "22", true), 0)
+    receive(mut b, 1, publish_retain_pkt("b/1", "3", true), 0)
+    receive(mut b, 1, publish_retain_pkt("b/2", "44", true), 0)
+    let _ = drain_out(mut b, 1)
+    open_connected(mut b, 2, "s")
+    let sub = std.bytes.Bytes.new()
+    sub.push_byte(0x82)
+    push_remaining(mut sub, 14)
+    sub.push_u16_be(1)
+    sub.push_u16_be(3)
+    sub.push_str("a/#")
+    sub.push_byte(0)
+    sub.push_u16_be(3)
+    sub.push_str("b/#")
+    sub.push_byte(0)
+    receive(mut b, 2, sub.view_of(), 0)
+    assert !is_closing(b, 2) && !should_read(b, 2)
+    let all = std.bytes.Bytes.new()
+    let first = take_out(mut b, 2)
+    assert first.len() == 31 && first.len() <= 40
+    all.push_bytes(first.view_of())
+    // Partial write above low keeps the pause; writing the rest resumes.
+    wrote(mut b, 2, 10, 0)
+    assert !should_read(b, 2)
+    wrote(mut b, 2, 21, 0)
+    assert should_read(b, 2) && has_work(b)
+    let rounds: u64 = 0
+    while has_work(b) && rounds < 8 {
+        service(mut b, 0)
+        let part = take_out(mut b, 2)
+        assert !part.is_empty() && !is_closing(b, 2)
+        assert b.sessions[1].outbox_len + b.sessions[1].inflight_out <= 40
+        all.push_bytes(part.view_of())
+        wrote(mut b, 2, part.len(), 0)
+        rounds += 1
+    }
+    assert !is_closing(b, 2) && !has_work(b)
+    let want = std.bytes.Bytes.new()
+    push_suback(mut want, 1, b"\x00\x00")
+    push_publish(mut want, "a/1", b"1", true)
+    push_publish(mut want, "a/2", b"22", true)
+    push_publish(mut want, "b/1", b"3", true)
+    push_publish(mut want, "b/2", b"44", true)
+    assert all.view_of().eq(want.view_of())
+}
+
+test "qos1 retained replay batches through window and waiting bounds" {
+    let lim = Limits { max_inflight: 1, max_outbox: 35, max_retained: 100, max_retained_bytes: 1000, ..Limits.standard() }
+    let b = Broker.new(lim, test_seed())
+    open_connected(mut b, 1, "p")
+    for i in 0..5 {
+        receive(mut b, 1, publish_qos1_retain_pkt("q/${i}", "v", (i + 1).to_u16()), 0)
+    }
+    let _ = drain_out(mut b, 1)
+    open_connected(mut b, 2, "s")
+    receive(mut b, 2, subscribe_pkt(1, "q/#", 1), 0)
+    let slot = find_slot(b, 2) ?? 0
+    assert !is_closing(b, 2)
+    // SUBACK 5 + first QoS1 frame 10 = 15; three wait (30 bytes), the fifth stays pending.
+    assert b.sessions[slot].outbox_len + b.sessions[slot].inflight_out == 15
+    assert b.sessions[slot].waiting_bytes == 30
+    assert b.sessions[slot].replay.len() == 1
+    assert !has_work(b) // waiting bound pauses pending replay, no busy spin
+
+    let first = take_out(mut b, 2)
+    let want_first = std.bytes.Bytes.new()
+    push_suback(mut want_first, 1, b"\x01")
+    let f0 = want_qos1_frame("q/0", b"v", true, false, 1)
+    want_first.push_bytes(f0.view_of())
+    assert first.view_of().eq(want_first.view_of())
+    wrote(mut b, 2, first.len(), 0)
+    receive(mut b, 2, b"\x40\x02\x00\x01", 0) // PUBACK pid 1 promotes q/1 and unblocks replay
+    assert b.sessions[slot].waiting_bytes == 20
+    assert has_work(b)
+    service(mut b, 0)
+    assert b.sessions[slot].waiting_bytes == 30 && b.sessions[slot].replay.is_empty()
+
+    let pid: u16 = 2
+    let idx: u64 = 1
+    while idx <= 4 {
+        let frame = take_out(mut b, 2)
+        let want = want_qos1_frame("q/${idx}", b"v", true, false, pid)
+        assert frame.view_of().eq(want.view_of())
+        wrote(mut b, 2, frame.len(), 0)
+        let ack = puback_pkt_bytes(pid)
+        receive(mut b, 2, ack.view_of(), 0)
+        pid += 1
+        idx += 1
+    }
+    assert !is_closing(b, 2) && !has_work(b)
+    assert b.sessions[slot].waiting.is_empty() && b.sessions[slot].inflight.is_empty()
+    assert alive_messages(b) == 0
+    // Retained store 5 * (3 + 1) + publisher id 1 + subscriber id 1 + filter 3 = 25.
+    assert stored_bytes(b) == 25
+}
+
+test "qos2 retained replay paces early items and completes the full handshake" {
+    let lim = Limits { max_inflight: 1, retry_ms: 60000, max_outbox: 35, max_retained: 100, max_retained_bytes: 1000, ..Limits.standard() }
+    let b = Broker.new(lim, test_seed())
+    open_clean(mut b, 1, "p", 0)
+    for i in 0..5 {
+        inbound_qos2_complete(mut b, 1, "z/${i}", "v", (i + 1).to_u16(), true, 0)
+    }
+    open_clean(mut b, 2, "s", 0)
+    receive(mut b, 2, subscribe_pkt(1, "z/#", 2), 0)
+    let slot = find_slot(b, 2) ?? 0
+    assert !is_closing(b, 2)
+    assert b.sessions[slot].outbox_len + b.sessions[slot].inflight_out == 15
+    assert b.sessions[slot].waiting_bytes == 30 && b.sessions[slot].replay.len() == 1
+    assert !has_work(b)
+
+    let first = take_out(mut b, 2)
+    let f0 = want_qos2_frame("z/0", "v", true, false, 1)
+    assert first.len() == 5 + f0.len()
+    wrote(mut b, 2, first.len(), 0)
+    receive(mut b, 2, pubrec_pkt(1), 0)
+    let rel0 = drain_out(mut b, 2)
+    let want_rel0 = pubrel_pkt(1)
+    assert rel0.view_of().eq(want_rel0.view_of())
+    receive(mut b, 2, pubcomp_pkt(1), 0)
+    assert b.sessions[slot].waiting_bytes == 20 && has_work(b)
+    service(mut b, 0)
+    assert b.sessions[slot].waiting_bytes == 30 && b.sessions[slot].replay.is_empty()
+
+    let pid: u16 = 2
+    let idx: u64 = 1
+    while idx <= 4 {
+        let frame = take_out(mut b, 2)
+        let want = want_qos2_frame("z/${idx}", "v", true, false, pid)
+        assert frame.view_of().eq(want.view_of())
+        wrote(mut b, 2, frame.len(), 0)
+        receive(mut b, 2, pubrec_pkt(pid), 0)
+        let rel = drain_out(mut b, 2)
+        let want_rel = pubrel_pkt(pid)
+        assert rel.view_of().eq(want_rel.view_of())
+        receive(mut b, 2, pubcomp_pkt(pid), 0)
+        pid += 1
+        idx += 1
+    }
+    assert !is_closing(b, 2) && !has_work(b)
+    assert b.sessions[slot].waiting.is_empty() && b.sessions[slot].inflight.is_empty()
+    assert alive_messages(b) == 0
+    assert stored_bytes(b) == 25
+}
+
+test "retained replay cleanup on unsubscribe and closed releases refs and accounting" {
+    let lim = Limits { max_outbox: 40, max_retained: 100, max_retained_bytes: 1000, ..Limits.standard() }
+    let b = Broker.new(lim, test_seed())
+    open_connected(mut b, 1, "p")
+    for i in 0..10 {
+        receive(mut b, 1, publish_retain_pkt("r/${i}", "v", true), 0)
+    }
+    let _ = drain_out(mut b, 1)
+    open_connected(mut b, 2, "s")
+    receive(mut b, 2, subscribe_pkt(1, "r/#", 0), 0)
+    let slot = find_slot(b, 2) ?? 0
+    assert !is_closing(b, 2)
+    // 4 retained frames queued (SUBACK 5 + 32 = 37), 6 left in pending replay refs.
+    assert b.sessions[slot].replay.len() == 1 && alive_messages(b) == 10
+    assert stored_bytes(b) == 82 // publisher 1 + subscriber 1 + filter 3 + retained 40 + outbox 37
+    let out = take_out(mut b, 2)
+    assert out.len() == 37
+    wrote(mut b, 2, out.len(), 0)
+    assert alive_messages(b) == 6 // rendered frames released their refs; replay holds 6
+    // Unsubscribe cancels pending replay and releases its snapshot refs.
+    receive(mut b, 2, unsubscribe_pkt(2, "r/#"), 0)
+    assert b.sessions[slot].replay.is_empty() && alive_messages(b) == 0
+    let unsuback = drain_out(mut b, 2)
+    assert unsuback.len() == 4
+    service(mut b, 0)
+    assert take_out(mut b, 2).is_empty()
+    closed(mut b, 2, 0)
+    assert stored_bytes(b) == 41 // publisher id 1 + retained 40
+    // Exact close of a session with queued frames + pending replay releases everything.
+    open_connected(mut b, 3, "s2")
+    receive(mut b, 3, subscribe_pkt(3, "r/#", 0), 0)
+    let slot3 = find_slot(b, 3) ?? 0
+    assert b.sessions[slot3].replay.len() == 1 && alive_messages(b) == 10
+    closed(mut b, 3, 0)
+    assert alive_messages(b) == 0
+    assert stored_bytes(b) == 41
+    closed(mut b, 1, 0)
+    assert stored_bytes(b) == 40 // only retained topics/payloads remain
+}
+
+test "retained replay cleanup on offline disconnect, expiry and takeover" {
+    let lim = Limits { max_outbox: 40, session_expiry_ms: 1000, max_retained: 100, max_retained_bytes: 1000, ..Limits.standard() }
+    let b = Broker.new(lim, test_seed())
+    open_connected(mut b, 1, "p")
+    for i in 0..10 {
+        receive(mut b, 1, publish_retain_pkt("r/${i}", "v", true), 0)
+    }
+    let _ = drain_out(mut b, 1)
+    open_persistent(mut b, 2, "s", 0)
+    receive(mut b, 2, subscribe_pkt(1, "r/#", 0), 0)
+    let slot = find_slot(b, 2) ?? 0
+    assert b.sessions[slot].replay.len() == 1 && alive_messages(b) == 10
+
+    // Persistent disconnect clears connection output and pending replay refs, keeps session.
+    closed(mut b, 2, 0)
+    assert !has(b, 2)
+    let ss = find_client_slot(b, "s") ?? 0
+    assert b.sessions[ss].offline && b.sessions[ss].replay.is_empty()
+    assert alive_messages(b) == 0
+    assert stored_bytes(b) == 45 // publisher 1 + retained 40 + offline id 1 + filter 3
+
+    // Reconnect resumes the persistent subscriptions without the dropped replay.
+    open_persistent(mut b, 4, "s", 10)
+    let _ = drain_out(mut b, 4)
+    assert alive_messages(b) == 0 && stored_bytes(b) == 45
+    closed(mut b, 4, 10)
+    tick(mut b, 1009)
+    assert find_client_slot(b, "s") is .Some(_)
+    tick(mut b, 1010)
+    assert find_client_slot(b, "s") is .None
+    assert stored_bytes(b) == 41
+
+    // Takeover of an online persistent session with pending replay clears old refs.
+    open_persistent(mut b, 5, "t", 2000)
+    receive(mut b, 5, subscribe_pkt(1, "r/#", 0), 2000)
+    assert alive_messages(b) == 10
+    open_persistent(mut b, 6, "t", 2000)
+    let _ = drain_out(mut b, 6)
+    assert !has(b, 5) && alive_messages(b) == 0
+    let st = find_slot(b, 6) ?? 0
+    assert b.sessions[st].alive && b.sessions[st].replay.is_empty()
+    assert stored_bytes(b) == 45
 }

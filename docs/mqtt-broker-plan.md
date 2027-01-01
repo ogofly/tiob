@@ -101,7 +101,7 @@ main.blood                   示例入口
 - [x] P1c QoS 1：入站正确按订阅 QoS 投递；出站 packet id/inflight/PUBACK/超时重传；retained/遗嘱 QoS 上限 1；QoS 2 入站断开（验收：61 单测、qos1 7 项、limits 7、e2e 17、diff 79/4、fuzz；重连重传随 P1d clean=0 会话）
 - [x] P1d 会话：clean=0 进程内持久会话、重连重传（inflight 恢复）、离线 QoS 1 队列（上限+溢出策略）、顶替、会话过期策略、`session_present`（验收：75 单测、sessions 9 项、limits 7、qos1 7、e2e 17、diff 79/4、fuzz）
 - [x] P1e QoS 2（原暂缓，现纳入，先于公平调度）：入站 PUBLISH→PUBREC（pid 去重）→PUBREL→PUBCOMP 后按 `min(发布, 授予)` 投递（时序对齐 Mosquitto）；重复 PUBLISH/PUBREL 幂等、未知/重复 PUBREL 回 PUBCOMP、非法 flags 断开；出站 PUBLISH→PUBREC→PUBREL→PUBCOMP 状态机、超时重传（PUBLISH DUP=1 / PUBREL）、重连恢复；与 QoS 1 共用窗口/pid/等待队列；SUBACK 原样授予 0/1/2；retained/遗嘱 QoS 2 不截断；clean=0 会话保留入站/出站 QoS 2 未完成状态；记账/上限覆盖 QoS 2 未确认逻辑字节；移除 diff allowlist 的 2 条 QoS2 项并新增 QoS2 差分用例（验收：89 单测、qos2 8 项、diff 88 用例/allowlist 仅 2 条协议版本、qos1 7、limits 7、sessions 9、e2e 17、fuzz）
-- [ ] P1f 公平调度：每连接每轮预算、outbox 高水位暂停读、retained 分批补发
+- [x] P1f 公平调度：每连接每轮预算、outbox 高水位暂停读、retained 分批补发（验收：101 单测、fairness 3 项、qos2 8、qos1 7、limits 7、sessions 9、diff 88/2 allow、e2e 17、fuzz）
 - 出口：3.1.1 QoS 0/1/2 与 Mosquitto 差分一致（仅版本差异 2 条）；断网重连/重复 PUBACK/PUBREC/PUBREL/大量 retained/退订重订等场景全过
 
 ### P2 加固与验证（对应质量门禁 M4）
