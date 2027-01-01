@@ -1,0 +1,26 @@
+/// Entry point: reads `PORT` (default 1883) and serves MQTT on 127.0.0.1.
+namespace tio
+
+/// The port from `PORT`, else 1883; `0` when it is not a port.
+pub fn port() -> u64 needs { std.sys.Env } {
+    let text = std.sys.Env.var("PORT") ?? "1883"
+    let n = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+    if n > 65535 { 0 } else { n }
+}
+
+/// Serves MQTT on 127.0.0.1:$PORT; exits `1` when it stops.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net } {
+    let p = port()
+    if p == 0 {
+        std.sys.Stdio.eprintln("tio: PORT must be 1 to 65535")
+        1
+    } else {
+        std.sys.Stdio.eprintln("tio: mqtt listening on 127.0.0.1:${p}")
+        try {
+            serve(p.to_u16())?
+        } catch {
+            _ => std.sys.Stdio.eprintln("tio: server stopped with an I/O error")
+        }
+        1
+    }
+}

@@ -1,0 +1,494 @@
+/// MQTT 3.1.1 control packets: framing, parsing client packets and encoding server replies.
+namespace tio
+
+/// Largest accepted remaining length; a larger packet closes the connection.
+pub const MAX_PACKET: u64 = 1048576
+
+/// CONNECT will message.
+pub struct Will {
+    pub topic: str
+    pub payload: Vec<u8>
+    pub retain: bool
+}
+
+/// One requested subscription from SUBSCRIBE.
+pub struct SubReq {
+    pub filter: str
+    pub qos: u8
+}
+
+/// A control packet received from a client.
+pub enum Packet {
+    Connect { client_id: str, clean: bool, will: Option<Will> }
+    Publish { topic: str, payload: Vec<u8>, qos: u8, retain: bool, pkid: u16 }
+    Subscribe { pkid: u16, filters: Vec<SubReq> }
+    Unsubscribe { pkid: u16, filters: Vec<str> }
+    Pingreq
+    Disconnect
+}
+
+/// Why parsing stopped.
+@derive(Copy)
+pub enum ParseError {
+    /// Malformed or not a packet a client may send: close the connection.
+    Malformed
+    /// CONNECT named another protocol or version: answer CONNACK 0x01 and close.
+    UnsupportedProtocol
+}
+
+/// What `peek_frame` found at the front of a receive buffer.
+@derive(Copy)
+pub enum Frame {
+    NeedMore
+    /// Bad remaining length or a packet larger than `MAX_PACKET`.
+    Bad
+    Ready { kind: u8, total: u64, body_at: u64 }
+}
+
+/// Reads the fixed header and remaining-length varint without consuming anything.
+pub fn peek_frame(bytes: [u8]) -> Frame {
+    if bytes.len() < 2 {
+        return .NeedMore
+    }
+    loop (i: u64 = 0, value: u64 = 0, mult: u64 = 1) {
+        if i >= 4 {
+            break .Bad
+        }
+        if 1 + i >= bytes.len() {
+            break .NeedMore
+        }
+        let b = bytes[1 + i]
+        value += (b & 127).to_u64() * mult
+        if (b & 128) == 0 {
+            if value > MAX_PACKET {
+                break .Bad
+            }
+            let total = 2 + i + value
+            if total > bytes.len() {
+                break .NeedMore
+            }
+            break .Ready { kind: bytes[0], total: total, body_at: 2 + i }
+        }
+        continue(i + 1, value, mult * 128)
+    }
+}
+
+/// Appends a remaining-length varint.
+pub fn push_remaining(mut out: std.bytes.Bytes, len: u64) {
+    let x = len
+    loop {
+        let b = (x % 128).to_u8()
+        x /= 128
+        if x > 0 {
+            out.push_byte(b | 128)
+        } else {
+            out.push_byte(b)
+            break
+        }
+    }
+}
+
+pub fn push_connack(mut out: std.bytes.Bytes, session_present: bool, code: u8) {
+    out.push_byte(0x20)
+    out.push_byte(2)
+    out.push_byte(if session_present { 1 } else { 0 })
+    out.push_byte(code)
+}
+
+/// A QoS 0 PUBLISH; `retain` is set only when replaying a retained message.
+pub fn push_publish(mut out: std.bytes.Bytes, topic: str, payload: [u8], retain: bool) {
+    out.push_byte(if retain { 0x31 } else { 0x30 })
+    push_remaining(mut out, 2 + topic.len() + payload.len())
+    out.push_u16_be(topic.len().to_u16())
+    out.push_str(topic)
+    out.push_bytes(payload)
+}
+
+pub fn push_puback(mut out: std.bytes.Bytes, pkid: u16) {
+    out.push_byte(0x40)
+    out.push_byte(2)
+    out.push_u16_be(pkid)
+}
+
+pub fn push_suback(mut out: std.bytes.Bytes, pkid: u16, codes: [u8]) {
+    out.push_byte(0x90)
+    push_remaining(mut out, 2 + codes.len())
+    out.push_u16_be(pkid)
+    out.push_bytes(codes)
+}
+
+pub fn push_unsuback(mut out: std.bytes.Bytes, pkid: u16) {
+    out.push_byte(0xB0)
+    out.push_byte(2)
+    out.push_u16_be(pkid)
+}
+
+pub fn push_pingresp(mut out: std.bytes.Bytes) {
+    out.push_byte(0xD0)
+    out.push_byte(0)
+}
+
+/// Parses one client packet body (`kind` is the first header byte).
+pub fn parse_packet(kind: u8, body: [u8]) -> Packet fails { ParseError } {
+    let typ = kind >> 4
+    let flags = kind & 15
+    if typ == 1 {
+        parse_connect(flags, body)?
+    } else if typ == 3 {
+        parse_publish(flags, body)?
+    } else if typ == 8 {
+        parse_subscribe(flags, body)?
+    } else if typ == 10 {
+        parse_unsubscribe(flags, body)?
+    } else if typ == 12 {
+        if flags != 0 || !body.is_empty() {
+            fail ParseError.Malformed
+        }
+        Packet.Pingreq
+    } else if typ == 14 {
+        if flags != 0 || !body.is_empty() {
+            fail ParseError.Malformed
+        }
+        Packet.Disconnect
+    } else {
+        fail ParseError.Malformed
+    }
+}
+
+priv fn read_byte(body: [u8], at: u64) -> u8 fails { ParseError } {
+    if at >= body.len() {
+        fail ParseError.Malformed
+    }
+    body[at]
+}
+
+priv fn read_u16(body: [u8], at: u64) -> u16 fails { ParseError } {
+    if at + 2 > body.len() {
+        fail ParseError.Malformed
+    }
+    (body[at].to_u16() << 8) | body[at + 1].to_u16()
+}
+
+/// A length-prefixed UTF-8 string; the result owns its bytes.
+priv fn read_str(body: [u8], at: u64) -> (str, u64) fails { ParseError } {
+    let n = read_u16(body, at)?
+    let start = at + 2
+    let end = start + n.to_u64()
+    if end > body.len() {
+        fail ParseError.Malformed
+    }
+    let s = try {
+        std.text.from_utf8_slice(body[start..end])?
+    } catch {
+        std.Malformed { .. } => fail ParseError.Malformed
+    }
+    (s, end)
+}
+
+/// A length-prefixed binary field (will payload, password).
+priv fn read_bin(body: [u8], at: u64) -> (Vec<u8>, u64) fails { ParseError } {
+    let n = read_u16(body, at)?
+    let start = at + 2
+    let end = start + n.to_u64()
+    if end > body.len() {
+        fail ParseError.Malformed
+    }
+    (body[start..end].to_vec(), end)
+}
+
+priv fn parse_connect(flags: u8, body: [u8]) -> Packet fails { ParseError } {
+    if flags != 0 {
+        fail ParseError.Malformed
+    }
+    let (proto, at) = read_str(body, 0)?
+    let level = read_byte(body, at)?
+    at += 1
+    if proto != "MQTT" || level != 4 {
+        fail ParseError.UnsupportedProtocol
+    }
+    let cflags = read_byte(body, at)?
+    at += 1
+    if (cflags & 1) != 0 {
+        fail ParseError.Malformed
+    }
+    let clean = (cflags & 2) != 0
+    let will_flag = (cflags & 4) != 0
+    let will_qos = (cflags >> 3) & 3
+    let will_retain = (cflags & 32) != 0
+    let password_flag = (cflags & 64) != 0
+    let username_flag = (cflags & 128) != 0
+    if !will_flag && (will_qos != 0 || will_retain) {
+        fail ParseError.Malformed
+    }
+    if will_flag && will_qos == 3 {
+        fail ParseError.Malformed
+    }
+    if password_flag && !username_flag {
+        fail ParseError.Malformed
+    }
+    at += 2 // keepalive: parsed, not enforced in the MVP
+    let (client_id, next) = read_str(body, at)?
+    at = next
+    let will: Option<Will> = if will_flag {
+        let (wtopic, w1) = read_str(body, at)?
+        if !valid_topic(wtopic) {
+            fail ParseError.Malformed
+        }
+        let (wpayload, w2) = read_bin(body, w1)?
+        at = w2
+        .Some(Will { topic: wtopic, payload: wpayload, retain: will_retain })
+    } else {
+        .None
+    }
+    if username_flag {
+        let (_, u1) = read_str(body, at)?
+        at = u1
+    }
+    if password_flag {
+        let (_, p1) = read_bin(body, at)?
+        at = p1
+    }
+    if at != body.len() {
+        fail ParseError.Malformed
+    }
+    Packet.Connect { client_id: client_id, clean: clean, will: will }
+}
+
+priv fn parse_publish(flags: u8, body: [u8]) -> Packet fails { ParseError } {
+    let dup = (flags & 8) != 0
+    let qos = (flags >> 1) & 3
+    let retain = (flags & 1) != 0
+    if qos == 3 || (qos == 0 && dup) {
+        fail ParseError.Malformed
+    }
+    let (topic, at) = read_str(body, 0)?
+    if !valid_topic(topic) {
+        fail ParseError.Malformed
+    }
+    let pkid: u16 = 0
+    let payload_at = at
+    if qos > 0 {
+        pkid = read_u16(body, at)?
+        if pkid == 0 {
+            fail ParseError.Malformed
+        }
+        payload_at = at + 2
+    }
+    if payload_at > body.len() {
+        fail ParseError.Malformed
+    }
+    Packet.Publish {
+        topic: topic,
+        payload: body[payload_at..body.len()].to_vec(),
+        qos: qos,
+        retain: retain,
+        pkid: pkid,
+    }
+}
+
+priv fn parse_subscribe(flags: u8, body: [u8]) -> Packet fails { ParseError } {
+    if flags != 2 {
+        fail ParseError.Malformed
+    }
+    let pkid = read_u16(body, 0)?
+    if pkid == 0 {
+        fail ParseError.Malformed
+    }
+    let at = 2
+    let filters: Vec<SubReq> = []
+    while at < body.len() {
+        let (filter, next) = read_str(body, at)?
+        at = next
+        let q = read_byte(body, at)?
+        at += 1
+        if q > 2 || !valid_filter(filter) {
+            fail ParseError.Malformed
+        }
+        filters.push(SubReq { filter: filter, qos: q })
+    }
+    if filters.is_empty() {
+        fail ParseError.Malformed
+    }
+    Packet.Subscribe { pkid: pkid, filters: filters }
+}
+
+priv fn parse_unsubscribe(flags: u8, body: [u8]) -> Packet fails { ParseError } {
+    if flags != 2 {
+        fail ParseError.Malformed
+    }
+    let pkid = read_u16(body, 0)?
+    if pkid == 0 {
+        fail ParseError.Malformed
+    }
+    let at = 2
+    let filters: Vec<str> = []
+    while at < body.len() {
+        let (filter, next) = read_str(body, at)?
+        at = next
+        filters.push(filter)
+    }
+    if filters.is_empty() {
+        fail ParseError.Malformed
+    }
+    Packet.Unsubscribe { pkid: pkid, filters: filters }
+}
+
+/// `0` when `parse_packet` succeeds, `1` for Malformed, `2` for UnsupportedProtocol.
+priv fn parse_code(kind: u8, body: [u8]) -> u8 {
+    try {
+        let _p = parse_packet(kind, body)?
+        0
+    } catch {
+        ParseError.Malformed => 1,
+        ParseError.UnsupportedProtocol => 2,
+    }
+}
+
+test "remaining length varint encodes and frames" {
+    let out = std.bytes.Bytes.new()
+    push_remaining(mut out, 0)
+    push_remaining(mut out, 127)
+    push_remaining(mut out, 128)
+    push_remaining(mut out, 16384)
+    push_remaining(mut out, 268435455)
+    let want = b"\x00\x7f\x80\x01\x80\x80\x01\xff\xff\xff\x7f"
+    assert out.view_of().eq(want)
+
+    assert peek_frame(b"") is .NeedMore
+    assert peek_frame(b"\x30") is .NeedMore
+    assert peek_frame(b"\x30\x05abc") is .NeedMore
+    let buf = std.bytes.Bytes.with_capacity(303)
+    for _ in 0..303 {
+        buf.push_byte(0)
+    }
+    buf.set(0, 0x30)
+    buf.set(1, 0xac)
+    buf.set(2, 0x02)
+    let f = peek_frame(buf.view_of())
+    assert f is .Ready { kind: 48, total: 303, body_at: 3 }
+    let big = b"\x30\xff\xff\xff\xff\x01"
+    assert peek_frame(big) is .Bad
+    let huge_header = b"\x30\x81\x80\x40"
+    assert peek_frame(huge_header) is .Bad
+}
+
+test "CONNECT parses client id, clean session and will" {
+    let body = b"\x00\x04MQTT\x04\x02\x00\x3c\x00\x02c1"
+    let p = parse_packet(0x10, body)?
+    assert match p {
+        .Connect { client_id, clean, will } => client_id == "c1" && clean && will.is_none(),
+        _ => false,
+    }
+    // Empty client id, clean session off.
+    let empty = b"\x00\x04MQTT\x04\x00\x00\x3c\x00\x00"
+    let p2 = parse_packet(0x10, empty)?
+    assert match p2 {
+        .Connect { client_id, clean, will } => client_id.is_empty() && !clean && will.is_none(),
+        _ => false,
+    }
+    // Will flag + will qos 1 + will retain, plus username.
+    let will_body = b"\x00\x04MQTT\x04\xac\x00\x0a\x00\x02c2\x00\x03w/t\x00\x03bye\x00\x01u"
+    let p3 = parse_packet(0x10, will_body)?
+    assert match p3 {
+        .Connect { client_id, clean, will } => match will {
+            .Some(w) => client_id == "c2" && !clean && w.topic == "w/t" && w.payload.len() == 3 && w.retain,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+test "CONNECT rejects bad protocol and flags" {
+    let v5 = b"\x00\x04MQTT\x05\x02\x00\x3c\x00\x02c1"
+    assert parse_code(0x10, v5) == 2
+    let old = b"\x00\x06MQIsdp\x03\x02\x00\x3c\x00\x02c1"
+    assert parse_code(0x10, old) == 2
+    let reserved = b"\x00\x04MQTT\x04\x03\x00\x3c\x00\x02c1"
+    assert parse_code(0x10, reserved) == 1
+    let bad_will_qos = b"\x00\x04MQTT\x04\x1c\x00\x3c\x00\x02c1\x00\x01t\x00\x00"
+    assert parse_code(0x10, bad_will_qos) == 1
+    let pw_only = b"\x00\x04MQTT\x04\x42\x00\x3c\x00\x02c1\x00\x01p"
+    assert parse_code(0x10, pw_only) == 1
+    let bad_will_topic = b"\x00\x04MQTT\x04\x06\x00\x3c\x00\x02c1\x00\x03a/#\x00\x00"
+    assert parse_code(0x10, bad_will_topic) == 1
+    assert parse_code(0x10, b"\x00\x04MQTT\x04\x02") == 1
+}
+
+test "PUBLISH parses qos, retain, packet id and payload" {
+    let body = b"\x00\x03a/bhi"
+    let p = parse_packet(0x30, body)?
+    assert match p {
+        .Publish { topic, payload, qos, retain, pkid } => {
+            topic == "a/b" && payload.len() == 2 && payload[0] == 'h' && payload[1] == 'i' && qos == 0 && !retain && pkid == 0
+        },
+        _ => false,
+    }
+    let q1 = b"\x00\x03a/b\x00\x07hi"
+    assert match parse_packet(0x32, q1)? {
+        .Publish { qos, pkid, .. } => qos == 1 && pkid == 7,
+        _ => false,
+    }
+    let ret = b"\x00\x03a/b"
+    assert match parse_packet(0x31, ret)? {
+        .Publish { retain, payload, .. } => retain && payload.is_empty(),
+        _ => false,
+    }
+    assert parse_code(0x36, q1) == 1 // qos 3
+    assert parse_code(0x38, body) == 1 // dup on qos 0
+    assert parse_code(0x30, b"\x00\x03a/#x") == 1
+    assert parse_code(0x30, b"\x00\x00x") == 1
+    assert parse_code(0x32, b"\x00\x03a/b\x00\x00") == 1 // qos 1 with packet id 0
+}
+
+test "SUBSCRIBE, UNSUBSCRIBE, PINGREQ and DISCONNECT parse" {
+    let sub = b"\x00\x05\x00\x03a/+\x01\x00\x01#\x02"
+    let p = parse_packet(0x82, sub)?
+    assert match p {
+        .Subscribe { pkid, filters } => pkid == 5 && filters.len() == 2 && filters[0].filter == "a/+" && filters[0].qos == 1 && filters[1].filter == "#",
+        _ => false,
+    }
+    assert parse_code(0x80, sub) == 1
+    assert parse_code(0x82, b"\x00\x05") == 1
+    assert parse_code(0x82, b"\x00\x05\x00\x01a\x03") == 1
+    // Invalid filters close the connection, as Mosquitto does.
+    assert parse_code(0x82, b"\x00\x05\x00\x05a/#/b\x00") == 1
+    assert parse_code(0x82, b"\x00\x05\x00\x02a+\x00") == 1
+    assert parse_code(0x82, b"\x00\x05\x00\x00\x00") == 1
+
+    let unsub = b"\x00\x06\x00\x03a/b\x00\x01#"
+    assert match parse_packet(0xA2, unsub)? {
+        .Unsubscribe { pkid, filters } => pkid == 6 && filters.len() == 2 && filters[0] == "a/b" && filters[1] == "#",
+        _ => false,
+    }
+    assert parse_code(0xA2, b"\x00\x06") == 1
+    assert parse_packet(0xC0, b"")? is .Pingreq
+    assert parse_code(0xC0, b"\x00") == 1
+    assert parse_packet(0xE0, b"")? is .Disconnect
+    assert parse_code(0xE0, b"\x00") == 1
+    assert parse_code(0x40, b"\x00\x01") == 1 // client PUBACK is unexpected
+    assert parse_code(0xF0, b"") == 1
+}
+
+test "server packets encode" {
+    let out = std.bytes.Bytes.new()
+    push_connack(mut out, false, 0)
+    assert out.view_of().eq(b"\x20\x02\x00\x00")
+    out.clear()
+    push_publish(mut out, "a/b", b"hi", false)
+    assert out.view_of().eq(b"\x30\x07\x00\x03a/bhi")
+    out.clear()
+    push_publish(mut out, "a/b", b"", true)
+    assert out.view_of().eq(b"\x31\x05\x00\x03a/b")
+    out.clear()
+    push_puback(mut out, 258)
+    assert out.view_of().eq(b"\x40\x02\x01\x02")
+    out.clear()
+    push_suback(mut out, 7, b"\x00\x80")
+    assert out.view_of().eq(b"\x90\x04\x00\x07\x00\x80")
+    out.clear()
+    push_unsuback(mut out, 7)
+    assert out.view_of().eq(b"\xb0\x02\x00\x07")
+    out.clear()
+    push_pingresp(mut out)
+    assert out.view_of().eq(b"\xd0\x00")
+}

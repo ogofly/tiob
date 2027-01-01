@@ -1,0 +1,308 @@
+/// Non-blocking TCP front end for the broker: one poll queue, one non-blocking socket per client.
+/// Adapted from the standard library's `kqueue_server` recipe.
+namespace tio
+
+/// Poll token of the listening socket; client tokens are their handle (raw fd + 1).
+pub const LISTENER_TOKEN: u64 = 9223372036854775808
+
+struct Sock {
+    handle: u64
+    raw: i32
+    fd: std.os.Fd
+}
+
+struct Server {
+    broker: Broker
+    socks: Vec<Sock>
+}
+
+/// What one socket call did.
+@derive(Copy)
+enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+pub fn Server.new() -> Server {
+    Server { broker: Broker.new(), socks: Vec.new() }
+}
+
+priv fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+/// Registers or updates `fd` in `poll` for `interest` under `token`.
+priv fn watch_token(mut poll: std.sys.Poller, fd: i32, token: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: token }
+    try {
+        std.sys.Poll.modify(mut poll, fd, tok, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, tok, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+priv fn deregister(mut poll: std.sys.Poller, raw: i32) needs { std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+}
+
+/// One non-blocking read onto the end of `into`.
+priv fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    try {
+        let n = std.sys.Net.recv_upto(fd, mut into, 4096)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch {
+        err => step_of(err)
+    }
+}
+
+/// One non-blocking write of `tx[from..]`.
+priv fn write_some(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    try {
+        .Moved(std.sys.Net.send_from(fd, tx, from)?)
+    } catch {
+        err => step_of(err)
+    }
+}
+
+priv fn find_sock(socks: Vec<Sock>, handle: u64) -> Option<u64> {
+    let items = socks.view_of()
+    for i in 0..items.len() {
+        if items[i].handle == handle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn take_sock(mut s: Server, handle: u64) -> Option<Sock> {
+    let .Some(i) = find_sock(s.socks, handle) else { return .None }
+    try { .Some(s.socks.swap_remove(i)?) } catch { std.NotFound {} => .None }
+}
+
+/// Removes the socket at index 0 (swap-remove), so the sweep visits each socket once.
+priv fn take_first_sock(mut s: Server) -> Option<Sock> {
+    try { .Some(s.socks.swap_remove(0)?) } catch { std.NotFound {} => .None }
+}
+
+/// Closes a client socket and drops its session (publishing the will if still set).
+priv fn hang_up(mut s: Server, mut poll: std.sys.Poller, move sock: Sock) needs { std.sys.Poll, std.sys.Net } {
+    deregister(mut poll, sock.raw)
+    std.sys.Net.close_quiet(move sock.fd)
+    remove(mut s.broker, sock.handle)
+}
+
+/// Writes what the broker queued for `sock`; returns false when the connection must close.
+priv fn flush(mut s: Server, mut poll: std.sys.Poller, sock: Sock) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let out = take_outbox(mut s.broker, sock.handle)
+    if out.is_empty() {
+        return watch_token(mut poll, sock.raw, sock.handle, std.sys.Interest.of(.Readable)) && !is_dead(s.broker, sock.handle)
+    }
+    let sent: Step = loop (at: u64 = 0) {
+        if at == out.len() {
+            break .Moved(at)
+        }
+        match write_some(sock.fd, out, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            out.consume(n)
+            let remaining = out.len()
+            put_back(mut s.broker, sock.handle, out)
+            let interest = if remaining > 0 {
+                std.sys.Interest.of(.Readable).with(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            watch_token(mut poll, sock.raw, sock.handle, interest) && !is_dead(s.broker, sock.handle)
+        },
+        _ => false,
+    }
+}
+
+/// Accepts every pending connection until the backlog is empty.
+priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let .Some(client) = next else { break }
+        let raw = client.borrow().raw_fd()
+        let handle = raw.to_u64() + 1
+        if watch_token(mut poll, raw, handle, std.sys.Interest.of(.Readable)) {
+            add(mut s.broker, handle)
+            s.socks.push(Sock { handle: handle, raw: raw, fd: move client })
+        } else {
+            std.sys.Net.close_quiet(move client)
+        }
+    }
+}
+
+/// Handles one poll event for client `handle`.
+priv fn on_client(mut s: Server, mut poll: std.sys.Poller, handle: u64, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net } {
+    let .Some(sock) = take_sock(mut s, handle) else { return }
+    if dead {
+        // Peer closed or errored: drain bytes that arrived before EOF so in-flight publishes are not lost.
+        let rx = std.bytes.Bytes.with_capacity(4096)
+        loop {
+            match read_some(sock.fd, mut rx) {
+                .Moved(_) => {
+                    feed(mut s.broker, handle, rx.view_of())
+                    rx.clear()
+                },
+                _ => break,
+            }
+        }
+        hang_up(mut s, mut poll, move sock)
+        return
+    }
+    if writable {
+        if flush(mut s, mut poll, sock) {
+            s.socks.push(move sock)
+        } else {
+            hang_up(mut s, mut poll, move sock)
+        }
+        return
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    match read_some(sock.fd, mut rx) {
+        .Moved(_) => {
+            feed(mut s.broker, handle, rx.view_of())
+            if is_dead(s.broker, handle) {
+                // Send any reply the broker queued before the error (CONNACK error codes), then close.
+                let _ = flush(mut s, mut poll, sock)
+                hang_up(mut s, mut poll, move sock)
+            } else {
+                s.socks.push(move sock)
+            }
+        },
+        .Blocked => {
+            s.socks.push(move sock)
+        },
+        _ => {
+            hang_up(mut s, mut poll, move sock)
+        },
+    }
+}
+
+/// Closes dead sockets and flushes every outbox; returns how many sessions were removed.
+priv fn sweep_once(mut s: Server, mut poll: std.sys.Poller) -> u64 needs { std.sys.Poll, std.sys.Net } {
+    let removed: u64 = 0
+    let total = s.socks.len()
+    for _ in 0..total {
+        let .Some(sock) = take_first_sock(mut s) else { break }
+        if !has(s.broker, sock.handle) {
+            // Taken over by a newer connection with the same client id.
+            deregister(mut poll, sock.raw)
+            std.sys.Net.close_quiet(move sock.fd)
+            removed += 1
+        } else if is_dead(s.broker, sock.handle) {
+            hang_up(mut s, mut poll, move sock)
+            removed += 1
+        } else if flush(mut s, mut poll, sock) {
+            s.socks.push(move sock)
+        } else {
+            hang_up(mut s, mut poll, move sock)
+            removed += 1
+        }
+    }
+    removed
+}
+
+/// Serves on `listener` from `poll` until waiting fails.
+pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net } {
+    let s = Server.new()
+    defer close_server(move s)
+    let listener_raw = listener.borrow().raw_fd()
+    if !watch_token(mut poll, listener_raw, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+        return std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER_TOKEN {
+                    accept_all(mut s, mut poll, listener)
+                } else {
+                    on_client(mut s, mut poll, ev.token.raw, ev.writable, ev.hangup || ev.error)
+                }
+            }
+            // Removals can publish wills into other outboxes, so sweep until none are left.
+            loop {
+                let removed = sweep_once(mut s, mut poll)
+                if removed == 0 {
+                    break
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(value) => break value,
+            .None => continue,
+        }
+    }
+}
+
+priv fn close_server(move s: Server) needs { std.sys.Net } {
+    let Server { socks, .. } = move s
+    Vec.drain_with<Sock>(move socks, |move sock: Sock| {
+        let Sock { fd, .. } = move sock
+        std.sys.Net.close_quiet(move fd)
+    })
+}
+
+/// Listens on 127.0.0.1:`port` and serves until waiting fails.
+pub fn serve(port: u16) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    let blocked: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if blocked is .Some(value) {
+        std.sys.Net.close_quiet(move listener)
+        fail value
+    }
+    let poll: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match poll {
+        .None => {
+            std.sys.Net.close_quiet(move listener)
+            fail std.sys.io(std.sys.IoKind.Invalid, "poll")
+        },
+        .Some(queue) => {
+            let q = queue
+            let stopped = run(listener, mut q)
+            std.sys.Poll.close(mut q) ?? ()
+            std.sys.Net.close_quiet(move listener)
+            fail stopped
+        },
+    }
+}

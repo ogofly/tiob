@@ -1,0 +1,125 @@
+/// MQTT 3.1.1 topic names, topic filters and wildcard matching (§4.7).
+namespace tio
+
+/// A publish topic: non-empty, no wildcards, no NUL.
+pub fn valid_topic(topic: str) -> bool {
+    if topic.is_empty() {
+        return false
+    }
+    for i in 0..topic.len() {
+        let b = topic.byte(i)
+        if b == '+' || b == '#' || b == 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// A subscribe filter: `+` and `#` only as whole levels, `#` only as the last level, no NUL.
+pub fn valid_filter(filter: str) -> bool {
+    if filter.is_empty() {
+        return false
+    }
+    let levels = filter.split("/")
+    for i in 0..levels.len() {
+        let level = levels[i]
+        if level == "#" {
+            if i + 1 != levels.len() {
+                return false
+            }
+        } else if level == "+" {
+            continue
+        } else {
+            for j in 0..level.len() {
+                let b = level.byte(j)
+                if b == '+' || b == '#' || b == 0 {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether `filter` matches `topic`. A leading `+` or `#` never matches `$`-prefixed topics.
+pub fn matches(filter: str, topic: str) -> bool {
+    if filter.is_empty() || topic.is_empty() {
+        return false
+    }
+    let fs = filter.split("/")
+    let ts = topic.split("/")
+    if ts[0].starts_with("$$") && (fs[0] == "+" || fs[0] == "#") {
+        return false
+    }
+    let i = 0
+    while i < fs.len() {
+        let f = fs[i]
+        if f == "#" {
+            return true
+        }
+        if i >= ts.len() {
+            return false
+        }
+        if f != "+" && f != ts[i] {
+            return false
+        }
+        i += 1
+    }
+    i == ts.len()
+}
+
+test "pattern matching follows MQTT 3.1.1" {
+    assert matches("#", "test/topic")
+    assert matches("#", "/test/topic")
+    assert matches("foo/#", "foo/bar/baz")
+    assert matches("foo/+/baz", "foo/bar/baz")
+    assert matches("foo/+/baz/#", "foo/bar/baz")
+    assert matches("foo/+/baz/#", "foo/bar/baz/bar")
+    assert matches("foo/foo/baz/#", "foo/foo/baz/bar")
+    assert matches("foo/#", "foo")
+    assert matches("foo/#", "foo/")
+    assert matches("/#", "/foo")
+    assert matches("test/topic/", "test/topic/")
+    assert matches("test/topic/+", "test/topic/")
+    assert matches("+/+/+/+/+/+/+/+/+/+/test", "one/two/three/four/five/six/seven/eight/nine/ten/test")
+    assert matches("+", "foo")
+    assert matches("+/+", "/finance")
+    assert matches("sport/tennis/player1/#", "sport/tennis/player1")
+    assert matches("sport/tennis/player1/#", "sport/tennis/player1/ranking")
+    assert matches("sport/tennis/player1/#", "sport/tennis/player1/score/wimbledon")
+    assert matches("sport/tennis/+", "sport/tennis/player1")
+    assert matches("sport/+", "sport/")
+    assert matches("+/tennis/#", "sport/tennis/player1")
+    assert !matches("foo/+", "foo")
+    assert !matches("foo/+", "foo/bar/baz")
+    assert !matches("foo", "foo/bar")
+    assert !matches("foo/#", "foobar/baz")
+    assert !matches("sport/tennis/+", "sport/tennis/player1/ranking")
+    assert !matches("sport/+", "sport")
+}
+
+test "wildcards at the first level skip dollar topics" {
+    assert matches("$$SYS/#", "$$SYS/broker/clients")
+    assert matches("$$SYS/monitor/+", "$$SYS/monitor/Clients")
+    assert !matches("#", "$$SYS/broker/clients")
+    assert !matches("+/monitor/Clients", "$$SYS/monitor/Clients")
+    assert !matches("/#", "$$SYS")
+}
+
+test "topic and filter validation" {
+    assert valid_topic("a/b")
+    assert valid_topic("/")
+    assert !valid_topic("")
+    assert !valid_topic("a/+/b")
+    assert !valid_topic("a/#")
+    assert valid_filter("#")
+    assert valid_filter("+")
+    assert valid_filter("a/+/b/#")
+    assert valid_filter("/")
+    assert !valid_filter("")
+    assert !valid_filter("a#")
+    assert !valid_filter("a/#/b")
+    assert !valid_filter("a/+b")
+    assert !valid_filter("a/b+")
+    assert !valid_filter("a/#x")
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "tio"
+    version: "0.1.0"
+    entry: "tio.main"
+}

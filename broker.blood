@@ -1,0 +1,660 @@
+/// Socket-free MQTT 3.1.1 broker state: sessions, subscriptions, retained messages and wills.
+namespace tio
+
+/// Pending outbound bytes allowed per client; a client further behind is disconnected.
+pub const MAX_OUTBOX: u64 = 1048576
+
+/// A retained message on one topic.
+pub struct Retained {
+    pub topic: str
+    pub payload: Vec<u8>
+}
+
+/// One client's protocol state plus its byte buffers.
+pub struct Session {
+    pub handle: u64,
+    pub client_id: str,
+    pub connected: bool,
+    pub will: Option<Will>,
+    pub filters: Vec<str>,
+    pub inbox: std.bytes.Bytes,
+    pub outbox: std.bytes.Bytes,
+    pub dead: bool,
+}
+
+/// All broker state; `handle` is any caller-chosen connection id (the server uses fd + 1).
+pub struct Broker {
+    pub sessions: Vec<Session>,
+    pub retained: Vec<Retained>,
+    priv next_id: u64,
+}
+
+priv enum Parsed {
+    Ok { packet: Packet }
+    Malformed
+    Unsupported
+}
+
+pub fn Broker.new() -> Broker {
+    Broker { sessions: Vec.new(), retained: Vec.new(), next_id: 0 }
+}
+
+/// Registers a freshly accepted connection before it has sent anything.
+pub fn add(mut b: Broker, handle: u64) {
+    b.sessions.push(Session {
+        handle: handle,
+        client_id: "",
+        connected: false,
+        will: .None,
+        filters: Vec.new(),
+        inbox: std.bytes.Bytes.with_capacity(4096),
+        outbox: std.bytes.Bytes.with_capacity(256),
+        dead: false,
+    })
+}
+
+pub fn has(b: Broker, handle: u64) -> bool {
+    find_session(b.sessions, handle).is_some()
+}
+
+pub fn is_dead(b: Broker, handle: u64) -> bool {
+    let .Some(idx) = find_session(b.sessions, handle) else { return true }
+    b.sessions[idx].dead
+}
+
+/// Feeds received bytes for `handle`; processes every complete packet in order.
+pub fn feed(mut b: Broker, handle: u64, data: [u8]) {
+    let .Some(s) = take_session(mut b, handle) else { return }
+    s.inbox.push_bytes(data)
+    process_inbox(mut b, mut s)
+    b.sessions.push(move s)
+}
+
+/// Removes `handle`; publishes its will if it never sent DISCONNECT.
+pub fn remove(mut b: Broker, handle: u64) {
+    let .Some(s) = take_session(mut b, handle) else { return }
+    drop_with_will(mut b, move s)
+}
+
+/// Moves the pending outbound bytes out so the server can flush them.
+pub fn take_outbox(mut b: Broker, handle: u64) -> std.bytes.Bytes {
+    let .Some(s) = take_session(mut b, handle) else { return std.bytes.Bytes.new() }
+    let out = std.mem.replace(mut s.outbox, std.bytes.Bytes.new())
+    b.sessions.push(move s)
+    out
+}
+
+/// Appends bytes the socket could not take yet (call right after `take_outbox`, before any feed).
+pub fn put_back(mut b: Broker, handle: u64, unsent: std.bytes.Bytes) {
+    if unsent.is_empty() {
+        return
+    }
+    let .Some(s) = take_session(mut b, handle) else { return }
+    s.outbox.push_bytes(unsent.view_of())
+    cap(mut s)
+    b.sessions.push(move s)
+}
+
+priv fn find_session(sessions: Vec<Session>, handle: u64) -> Option<u64> {
+    let items = sessions.view_of()
+    for i in 0..items.len() {
+        if items[i].handle == handle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn take_session(mut b: Broker, handle: u64) -> Option<Session> {
+    let .Some(idx) = find_session(b.sessions, handle) else { return .None }
+    try { .Some(b.sessions.swap_remove(idx)?) } catch { std.NotFound {} => .None }
+}
+
+/// Removes the session at index 0 (swap-remove), so `route` visits each session once.
+priv fn take_first(mut b: Broker) -> Option<Session> {
+    try { .Some(b.sessions.swap_remove(0)?) } catch { std.NotFound {} => .None }
+}
+
+/// Another connected session already using `client_id`, if any.
+priv fn find_client(b: Broker, client_id: str, except: u64) -> Option<u64> {
+    let items = b.sessions.view_of()
+    for i in 0..items.len() {
+        if items[i].connected && items[i].handle != except && items[i].client_id == client_id {
+            return .Some(items[i].handle)
+        }
+    }
+    .None
+}
+
+priv fn cap(mut s: Session) {
+    if s.outbox.len() > MAX_OUTBOX {
+        s.dead = true
+    }
+}
+
+/// How many of `s`'s subscriptions match `topic`. Like Mosquitto, each matching
+/// subscription gets its own copy (MQTT 3.1.1 allows either this or one copy per client).
+priv fn match_count(s: Session, topic: str) -> u64 {
+    if !s.connected || s.dead {
+        return 0
+    }
+    let n: u64 = 0
+    for i in 0..s.filters.len() {
+        if matches(s.filters[i], topic) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Sends one QoS 0 PUBLISH to every other live session with a matching subscription.
+priv fn route(mut b: Broker, topic: str, payload: [u8]) {
+    let total = b.sessions.len()
+    for _ in 0..total {
+        let .Some(cl) = take_first(mut b) else { break }
+        let n = match_count(cl, topic)
+        for _ in 0..n {
+            push_publish(mut cl.outbox, topic, payload, false)
+        }
+        if n > 0 {
+            cap(mut cl)
+        }
+        b.sessions.push(move cl)
+    }
+}
+
+priv fn process_inbox(mut b: Broker, mut s: Session) {
+    loop {
+        if s.dead {
+            break
+        }
+        match peek_frame(s.inbox.view_of()) {
+            .NeedMore => break,
+            .Bad => {
+                s.dead = true
+                break
+            },
+            .Ready { kind, total, body_at } => {
+                let parsed: Parsed = try {
+                    let body = s.inbox.view_range(body_at, total)
+                    let p = parse_packet(kind, body)?
+                    Parsed.Ok { packet: p }
+                } catch {
+                    ParseError.Malformed => Parsed.Malformed,
+                    ParseError.UnsupportedProtocol => Parsed.Unsupported,
+                }
+                s.inbox.consume(total)
+                match parsed {
+                    .Ok { packet } => handle_packet(mut b, mut s, move packet),
+                    .Malformed => {
+                        s.dead = true
+                        break
+                    },
+                    .Unsupported => {
+                        if !s.connected {
+                            push_connack(mut s.outbox, false, 1)
+                        }
+                        s.dead = true
+                        break
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn handle_packet(mut b: Broker, mut s: Session, move packet: Packet) {
+    match move packet {
+        .Connect { client_id, clean, will } => {
+            if s.connected {
+                s.dead = true
+                return
+            }
+            let cid = client_id
+            if cid.is_empty() {
+                if clean {
+                    b.next_id += 1
+                    cid = "tio-${b.next_id}"
+                } else {
+                    push_connack(mut s.outbox, false, 2)
+                    s.dead = true
+                    return
+                }
+            }
+            // Take over: kick the existing connection with this client id.
+            loop {
+                let .Some(other) = find_client(b, cid, s.handle) else { break }
+                let .Some(os) = take_session(mut b, other) else { break }
+                drop_with_will(mut b, move os)
+            }
+            s.client_id = cid
+            s.connected = true
+            s.will = will
+            push_connack(mut s.outbox, false, 0)
+        },
+        .Publish { topic, payload, qos, retain, pkid } => {
+            if !s.connected || qos == 2 {
+                s.dead = true
+                return
+            }
+            if qos == 1 {
+                push_puback(mut s.outbox, pkid)
+            }
+            if retain {
+                set_retained(mut b, topic, payload.view_of())
+            }
+            route(mut b, topic, payload.view_of())
+            for _ in 0..match_count(s, topic) {
+                push_publish(mut s.outbox, topic, payload.view_of(), false)
+            }
+            cap(mut s)
+        },
+        .Subscribe { pkid, filters } => {
+            if !s.connected {
+                s.dead = true
+                return
+            }
+            let codes: Vec<u8> = []
+            let accepted: Vec<str> = []
+            for req in move filters {
+                codes.push(0)
+                accepted.push(req.filter.clone())
+                if !s.filters.contains(req.filter.clone()) {
+                    s.filters.push(req.filter)
+                }
+            }
+            push_suback(mut s.outbox, pkid, codes.view_of())
+            for filter in move accepted {
+                replay_retained(b, mut s, filter)
+            }
+            cap(mut s)
+        },
+        .Unsubscribe { pkid, filters } => {
+            if !s.connected {
+                s.dead = true
+                return
+            }
+            for filter in move filters {
+                remove_filter(mut s.filters, filter)
+            }
+            push_unsuback(mut s.outbox, pkid)
+        },
+        .Pingreq => {
+            if !s.connected {
+                s.dead = true
+                return
+            }
+            push_pingresp(mut s.outbox)
+        },
+        .Disconnect => {
+            // A clean disconnect discards the will.
+            s.will = .None
+            s.dead = true
+        },
+    }
+}
+
+priv fn replay_retained(b: Broker, mut s: Session, filter: str) {
+    let rs = b.retained.view_of()
+    for j in 0..rs.len() {
+        if matches(filter, rs[j].topic) {
+            let payload = rs[j].payload.view_of()
+            push_publish(mut s.outbox, rs[j].topic, payload, true)
+        }
+    }
+}
+
+/// Empty payload clears the retained message for `topic`; anything else replaces it.
+priv fn set_retained(mut b: Broker, topic: str, payload: [u8]) {
+    let i = 0
+    while i < b.retained.len() {
+        if b.retained[i].topic == topic {
+            let gone: Option<Retained> = try { .Some(b.retained.swap_remove(i)?) } catch { std.NotFound {} => .None }
+            if gone is .None { i += 1 }
+        } else {
+            i += 1
+        }
+    }
+    if !payload.is_empty() {
+        b.retained.push(Retained { topic: topic.clone(), payload: payload.to_vec() })
+    }
+}
+
+priv fn remove_filter(mut xs: Vec<str>, x: str) {
+    let i = 0
+    while i < xs.len() {
+        if xs[i] == x {
+            let gone: Option<str> = try { .Some(xs.swap_remove(i)?) } catch { std.NotFound {} => .None }
+            if gone is .None { i += 1 }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Drops a session; if it had a will (no DISCONNECT cleared it), stores and publishes it.
+priv fn drop_with_will(mut b: Broker, move s: Session) {
+    if !s.connected {
+        return
+    }
+    let Session { will, .. } = move s
+    match move will {
+        .Some(w) => {
+            if w.retain {
+                set_retained(mut b, w.topic, w.payload.view_of())
+            }
+            route(mut b, w.topic, w.payload.view_of())
+        },
+        .None => (),
+    }
+}
+
+test "connect handshake and client id rules" {
+    let b = Broker.new()
+    add(mut b, 1)
+    feed(mut b, 1, b"\x10\x0e\x00\x04MQTT\x04\x02\x00\x3c\x00\x02c1")
+    let o1 = take_outbox(mut b, 1)
+    assert o1.view_of().eq(b"\x20\x02\x00\x00")
+    assert has(b, 1) && !is_dead(b, 1)
+
+    // Empty client id with a clean session gets a generated id.
+    add(mut b, 2)
+    feed(mut b, 2, b"\x10\x0c\x00\x04MQTT\x04\x02\x00\x3c\x00\x00")
+    let o2 = take_outbox(mut b, 2)
+    assert o2.view_of().eq(b"\x20\x02\x00\x00")
+    assert !is_dead(b, 2)
+
+    // Empty client id without a clean session is rejected with code 2.
+    add(mut b, 3)
+    feed(mut b, 3, b"\x10\x0c\x00\x04MQTT\x04\x00\x00\x3c\x00\x00")
+    let o3 = take_outbox(mut b, 3)
+    assert o3.view_of().eq(b"\x20\x02\x00\x02")
+    assert is_dead(b, 3)
+}
+
+test "first packet must be CONNECT and a second CONNECT is fatal" {
+    let b = Broker.new()
+    add(mut b, 1)
+    feed(mut b, 1, b"\x30\x03\x00\x01t")
+    assert is_dead(b, 1)
+
+    add(mut b, 2)
+    feed(mut b, 2, b"\x10\x0e\x00\x04MQTT\x05\x02\x00\x3c\x00\x02c1")
+    let o = take_outbox(mut b, 2)
+    assert o.view_of().eq(b"\x20\x02\x00\x01")
+    assert is_dead(b, 2)
+
+    add(mut b, 3)
+    feed(mut b, 3, connect_pkt("c3"))
+    let o3 = take_outbox(mut b, 3)
+    assert o3.view_of().eq(b"\x20\x02\x00\x00")
+    feed(mut b, 3, connect_pkt("c3"))
+    assert is_dead(b, 3)
+}
+
+test "duplicate client id takes over the old connection" {
+    let b = Broker.new()
+    add(mut b, 1)
+    feed(mut b, 1, connect_pkt("dup"))
+    let _ = take_outbox(mut b, 1)
+    add(mut b, 2)
+    feed(mut b, 2, connect_pkt("dup"))
+    let o = take_outbox(mut b, 2)
+    assert o.view_of().eq(b"\x20\x02\x00\x00")
+    assert !has(b, 1) && has(b, 2)
+}
+
+test "subscribe matches wildcards and routes publishes" {
+    let b = Broker.new()
+    add(mut b, 1)
+    feed(mut b, 1, connect_pkt("sub"))
+    let _ = take_outbox(mut b, 1)
+    feed(mut b, 1, subscribe_pkt(5, "a/+/c", 2))
+    let suback = take_outbox(mut b, 1)
+    assert suback.view_of().eq(b"\x90\x03\x00\x05\x00")
+
+    add(mut b, 2)
+    feed(mut b, 2, connect_pkt("pub"))
+    let _ = take_outbox(mut b, 2)
+
+    feed(mut b, 2, publish_pkt("a/b/c", "hi"))
+    let got = take_outbox(mut b, 1)
+    assert got.view_of().eq(b"\x30\x09\x00\x05a/b/chi")
+    let own = take_outbox(mut b, 2)
+    assert own.is_empty()
+
+    feed(mut b, 2, publish_pkt("a/b/d", "no"))
+    let none = take_outbox(mut b, 1)
+    assert none.is_empty()
+
+    feed(mut b, 1, unsubscribe_pkt(6, "a/+/c"))
+    let unsuback = take_outbox(mut b, 1)
+    assert unsuback.view_of().eq(b"\xb0\x02\x00\x06")
+    feed(mut b, 2, publish_pkt("a/b/c", "hi"))
+    let after = take_outbox(mut b, 1)
+    assert after.is_empty()
+}
+
+test "qos1 publish is acknowledged and delivered at qos0; qos2 closes" {
+    let b = Broker.new()
+    add(mut b, 1)
+    feed(mut b, 1, connect_pkt("sub"))
+    let _ = take_outbox(mut b, 1)
+    feed(mut b, 1, subscribe_pkt(1, "t", 1))
+    let _ = take_outbox(mut b, 1)
+
+    add(mut b, 2)
+    feed(mut b, 2, connect_pkt("pub"))
+    let _ = take_outbox(mut b, 2)
+    feed(mut b, 2, b"\x32\x06\x00\x01t\x00\x09x")
+    let ack = take_outbox(mut b, 2)
+    assert ack.view_of().eq(b"\x40\x02\x00\x09")
+    let got = take_outbox(mut b, 1)
+    assert got.view_of().eq(b"\x30\x04\x00\x01tx")
+
+    feed(mut b, 2, b"\x34\x06\x00\x01t\x00\x0ax")
+    assert is_dead(b, 2)
+}
+
+test "invalid subscribe filter closes the connection" {
+    let b = Broker.new()
+    add(mut b, 1)
+    feed(mut b, 1, connect_pkt("c1"))
+    let _ = take_outbox(mut b, 1)
+    feed(mut b, 1, subscribe_pkt(7, "a/#/b", 0))
+    assert is_dead(b, 1)
+    assert take_outbox(mut b, 1).is_empty()
+}
+
+test "retained messages replay, update and clear" {
+    let b = Broker.new()
+    add(mut b, 1)
+    feed(mut b, 1, connect_pkt("pub"))
+    let _ = take_outbox(mut b, 1)
+    feed(mut b, 1, publish_retain_pkt("r/1", "v", true))
+    assert take_outbox(mut b, 1).is_empty()
+
+    add(mut b, 2)
+    feed(mut b, 2, connect_pkt("sub"))
+    let _ = take_outbox(mut b, 2)
+    feed(mut b, 2, subscribe_pkt(3, "r/#", 0))
+    let got = take_outbox(mut b, 2)
+    assert got.view_of().eq(b"\x90\x03\x00\x03\x00\x31\x06\x00\x03r/1v")
+
+    // A live publish reaches current subscribers with retain = 0.
+    feed(mut b, 1, publish_retain_pkt("r/1", "v2", true))
+    let live = take_outbox(mut b, 2)
+    assert live.view_of().eq(b"\x30\x07\x00\x03r/1v2")
+
+    // A new subscriber sees the updated retained message.
+    add(mut b, 3)
+    feed(mut b, 3, connect_pkt("sub2"))
+    let _ = take_outbox(mut b, 3)
+    feed(mut b, 3, subscribe_pkt(4, "r/1", 0))
+    let got2 = take_outbox(mut b, 3)
+    assert got2.view_of().eq(b"\x90\x03\x00\x04\x00\x31\x07\x00\x03r/1v2")
+
+    // Empty retained payload clears; current subscribers still receive it once.
+    feed(mut b, 1, publish_retain_pkt("r/1", "", true))
+    let cleared = take_outbox(mut b, 2)
+    assert cleared.view_of().eq(b"\x30\x05\x00\x03r/1")
+    add(mut b, 4)
+    feed(mut b, 4, connect_pkt("sub3"))
+    let _ = take_outbox(mut b, 4)
+    feed(mut b, 4, subscribe_pkt(5, "r/#", 0))
+    let none = take_outbox(mut b, 4)
+    assert none.view_of().eq(b"\x90\x03\x00\x05\x00")
+}
+
+test "will fires on abnormal close and takeover, not on DISCONNECT" {
+    let b = Broker.new()
+    add(mut b, 1)
+    feed(mut b, 1, connect_pkt("sub"))
+    let _ = take_outbox(mut b, 1)
+    feed(mut b, 1, subscribe_pkt(1, "w/#", 0))
+    let _ = take_outbox(mut b, 1)
+
+    add(mut b, 2)
+    feed(mut b, 2, connect_will_pkt("v1", "w/x", "bye", false))
+    let _ = take_outbox(mut b, 2)
+    remove(mut b, 2)
+    let got = take_outbox(mut b, 1)
+    assert got.view_of().eq(b"\x30\x08\x00\x03w/xbye")
+
+    add(mut b, 3)
+    feed(mut b, 3, connect_will_pkt("v2", "w/x", "no", false))
+    let _ = take_outbox(mut b, 3)
+    feed(mut b, 3, b"\xe0\x00")
+    remove(mut b, 3)
+    assert take_outbox(mut b, 1).is_empty()
+
+    // Takeover publishes the old connection's will.
+    add(mut b, 4)
+    feed(mut b, 4, connect_will_pkt("wv", "w/y", "k", false))
+    let _ = take_outbox(mut b, 4)
+    add(mut b, 5)
+    feed(mut b, 5, connect_pkt("wv"))
+    let _ = take_outbox(mut b, 5)
+    let kicked = take_outbox(mut b, 1)
+    assert kicked.view_of().eq(b"\x30\x06\x00\x03w/yk")
+    assert !has(b, 4) && has(b, 5)
+
+    // A retained will is stored for later subscribers.
+    add(mut b, 6)
+    feed(mut b, 6, connect_will_pkt("v3", "w/r", "last", true))
+    let _ = take_outbox(mut b, 6)
+    remove(mut b, 6)
+    let live = take_outbox(mut b, 1)
+    assert live.view_of().eq(b"\x30\x09\x00\x03w/rlast")
+    add(mut b, 7)
+    feed(mut b, 7, connect_pkt("late"))
+    let _ = take_outbox(mut b, 7)
+    feed(mut b, 7, subscribe_pkt(9, "w/r", 0))
+    let replay = take_outbox(mut b, 7)
+    assert replay.view_of().eq(b"\x90\x03\x00\x09\x00\x31\x09\x00\x03w/rlast")
+}
+
+test "overlapping subscriptions each get a copy, like Mosquitto" {
+    let b = Broker.new()
+    add(mut b, 1)
+    feed(mut b, 1, connect_pkt("sub"))
+    let _ = take_outbox(mut b, 1)
+    feed(mut b, 1, subscribe_pkt(1, "a/#", 0))
+    let _ = take_outbox(mut b, 1)
+    feed(mut b, 1, subscribe_pkt(2, "a/b", 0))
+    let _ = take_outbox(mut b, 1)
+    add(mut b, 2)
+    feed(mut b, 2, connect_pkt("pub"))
+    let _ = take_outbox(mut b, 2)
+    feed(mut b, 2, publish_pkt("a/b", "hi"))
+    let got = take_outbox(mut b, 1)
+    assert got.view_of().eq(b"\x30\x07\x00\x03a/bhi\x30\x07\x00\x03a/bhi")
+}
+
+test "ping and unsplit packets across feeds" {
+    let b = Broker.new()
+    add(mut b, 1)
+    let hello = connect_pkt("c1")
+    feed(mut b, 1, hello.view_range(0, 3))
+    assert take_outbox(mut b, 1).is_empty()
+    feed(mut b, 1, hello.view_range(3, hello.len()))
+    let o = take_outbox(mut b, 1)
+    assert o.view_of().eq(b"\x20\x02\x00\x00")
+    feed(mut b, 1, b"\xc0\x00")
+    let pong = take_outbox(mut b, 1)
+    assert pong.view_of().eq(b"\xd0\x00")
+    assert !is_dead(b, 1)
+}
+
+/// CONNECT with client id `id`, clean session on, no will.
+priv fn connect_pkt(id: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x10)
+    push_remaining(mut out, 12 + id.len())
+    out.push_u16_be(4)
+    out.push_str("MQTT")
+    out.push_byte(4)
+    out.push_byte(2)
+    out.push_u16_be(60)
+    out.push_u16_be(id.len().to_u16())
+    out.push_str(id)
+    out
+}
+
+/// CONNECT with a QoS 0 will.
+priv fn connect_will_pkt(id: str, wtopic: str, wpayload: str, retain: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let flags: u8 = if retain { 0x26 } else { 0x06 }
+    let remaining = 12 + id.len() + 2 + wtopic.len() + 2 + wpayload.len()
+    out.push_byte(0x10)
+    push_remaining(mut out, remaining)
+    out.push_u16_be(4)
+    out.push_str("MQTT")
+    out.push_byte(4)
+    out.push_byte(flags)
+    out.push_u16_be(60)
+    out.push_u16_be(id.len().to_u16())
+    out.push_str(id)
+    out.push_u16_be(wtopic.len().to_u16())
+    out.push_str(wtopic)
+    out.push_u16_be(wpayload.len().to_u16())
+    out.push_str(wpayload)
+    out
+}
+
+priv fn publish_pkt(topic: str, payload: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x30)
+    push_remaining(mut out, 2 + topic.len() + payload.len())
+    out.push_u16_be(topic.len().to_u16())
+    out.push_str(topic)
+    out.push_str(payload)
+    out
+}
+
+priv fn publish_retain_pkt(topic: str, payload: str, retain: bool) -> std.bytes.Bytes {
+    let out = publish_pkt(topic, payload)
+    out.set(0, if retain { 0x31 } else { 0x30 })
+    out
+}
+
+priv fn subscribe_pkt(pkid: u16, filter: str, qos: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x82)
+    push_remaining(mut out, 2 + 2 + filter.len() + 1)
+    out.push_u16_be(pkid)
+    out.push_u16_be(filter.len().to_u16())
+    out.push_str(filter)
+    out.push_byte(qos)
+    out
+}
+
+priv fn unsubscribe_pkt(pkid: u16, filter: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0xA2)
+    push_remaining(mut out, 2 + 2 + filter.len())
+    out.push_u16_be(pkid)
+    out.push_u16_be(filter.len().to_u16())
+    out.push_str(filter)
+    out
+}
