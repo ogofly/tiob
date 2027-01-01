@@ -106,20 +106,20 @@ main.blood                   示例入口
 
 ### P2 加固与验证（对应质量门禁 M4）
 
-- [ ] 从 OASIS 3.1.1 规范整理规范语句清单（`MQTT-x.y.z-n`），建覆盖矩阵
-- [ ] 净室一致性测试（Python 标准库 + 原始 socket，`@covers` 标语句，可借 ichor `conformance/` 骨架）；失败输出条款号 + hex + 重跑命令
-- [ ] 抽查“植入故障必须让对应测试失败”（mutants），防假绿
-- [ ] 差分测试套件固化（同输入打 Mosquitto 2.1.2 与本 broker，差异 allowlist 入文档）
-- [ ] 外部基线：paho.mqtt.testing `client_test.py`（3.1.1）与 Mosquitto `test/broker/` 适用子集，固定 commit/哈希，skip 项写原因
-- [ ] 异构客户端：mosquitto 客户端 + mqttx CLI + 一个非 mosquitto 客户端（paho-python 或 paho-go）
-- [ ] 畸形/随机字节/随机分片/半包测试；Blood `--fuzz`；`tests/fuzz/` 网络变异器跑 60s 无 crash/OOM
-- [ ] `tests/chaos/`：Toxiproxy 起代理，`slicer` 1 字节切片跑 e2e、`bandwidth` 慢消费者、`reset_peer`/`timeout` 在 QoS1 PUBACK 前掐断
-- [ ] 上限与内存测试：撞各个上限的行为可预期；记账不泄漏
-- [ ] `scripts/leak-check.sh`：连接/断开后 FD 回基线、RSS 不持续上涨；`scripts/verify-*.sh` 单一入口
-- [ ] Linux（x86_64 或 arm64）实机跑 `blood test` + e2e（提前到 P2，不拖到压测）
-- [ ] 基础摸底：连接数、QoS1 吞吐、内存占用，记录基线
-- [ ] README 同步支持矩阵/已知限制/与 Mosquitto 差异
-- 出口：核心协议用例全绿、随机/变异测试无 crash/卡死、差分与限制有文档、验证脚本一键可跑
+- [x] 从 OASIS 3.1.1 规范整理规范语句清单（`MQTT-x.y.z-n`），建覆盖矩阵：`tests/conformance/statements.json` 141 条（含规范排版笔误 2 条并备注），已测 120 / 未测 21（原因分类记录）
+- [x] 净室一致性测试（Python 标准库 + 原始 socket，`@covers` 标语句）：107 测试全过，覆盖 120 条款；失败输出条款号 + hex + 重跑命令；JSON 报告；对 Mosquitto 2.1.2 校准 105 过 / 2 条登记差异（`deviations.json`）
+- [x] 抽查“植入故障必须让对应测试失败”（mutants）：`scripts/mutant-check.sh` 8/8 killed
+- [x] 差分测试套件固化（同输入打 Mosquitto 2.1.2 与本 broker）：88 用例，allowlist 仅剩协议版本 2 条
+- [x] 外部基线：paho.mqtt.testing `client_test.py`（3.1.1，固定 commit）9 过 / 1 预期失败 `test_subscribe_failure`（需 ACL，无 ACL 配置的 Mosquitto 同样失败）；Mosquitto `test/broker/` 原始脚本未直接适配，改用净室套件 + Mosquitto 校准 + 88 例差分覆盖
+- [x] 异构客户端：mosquitto CLI + MQTTX CLI（`-V 3.1.1`）+ paho-mqtt 2.2.0（uv venv）全过
+- [x] 畸形/随机字节/随机分片/半包测试；`tests/fuzz/` 网络变异器跑 60s 无 crash/OOM（verify-all 默认 60s）
+- [x] `tests/chaos/`：Toxiproxy `slicer` 1 字节（raw 双向 + e2e 上行）全过、`bandwidth` 慢消费者隔离 + 停滞消费者被 outbox 上限截断、`reset_peer` 在 QoS1 PUBACK 前掐断后重连 `DUP=1` 同 pid 重传
+- [x] 上限与内存测试：撞各个上限的行为可预期；记账不泄漏
+- [x] `tests/leak/leak_check.py`：3 轮 × 150 客户端后 FD 回基线、RSS 稳定、broker 健康；`scripts/verify-*.sh` 单一入口
+- [x] Linux（arm64）实机（Docker Ubuntu 24.04，Blood 0.0.30）：`blood check` + 101 单测 + `blood build` + e2e 17 项全过
+- [x] 基础摸底：连接 ~6.4k/s 顺序、~6.6k/s 并发 100、QoS1 ~88k msg/s（100B/窗口20）、RSS ~2.1MB，记录于 `docs/perf-baseline.md`
+- [x] README 同步支持矩阵/已知限制/与 Mosquitto 差异；`docs/verification.md` 汇总
+- 出口：核心协议用例全绿、随机/变异测试无 crash/卡死、差分与限制有文档、验证脚本一键可跑（`scripts/verify-all.sh`）
 
 ### 后置（本轮不做，接口留好）
 

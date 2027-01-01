@@ -106,7 +106,18 @@ mosquitto_pub -h 127.0.0.1 -p 1883 -t 'a/b/c' -m hi
 | `tests/sessions/sessions_broker.py` | P1d 持久会话（session_present/离线队列/过期/淘汰/顶替）黑盒验收入口 |
 | `tests/qos2/qos2_broker.py` | P1e QoS 2（入站去重/出站握手/重传/retained/will QoS2/持久重连/异常 ack 与非法 flags）黑盒验收入口 |
 | `tests/fairness/fairness_broker.py` | P1f 公平/背压/分批（ping 洪泛、retained 分批补发、洪泛不饿死其他客户端）黑盒验收入口（只读验收） |
-| `scripts/verify-all.sh` | 当前验证总入口（调用 verify-p1f） |
+| `tests/conformance/` | 净室 MQTT 3.1.1 一致性套件（107 测试覆盖 120 条款，`statements.json` 全量 141 条款）+ Mosquitto 校准 `deviations.json` + `mutants.py` |
+| `tests/upstream/run_paho_testing.py` | 外部基线：Eclipse paho.mqtt.testing `client_test.py`（固定 commit，9 过 + 1 预期失败 `test_subscribe_failure` 需 ACL） |
+| `tests/clients/hetero_clients.py` | 异构客户端矩阵：mosquitto CLI、MQTTX CLI（`-V 3.1.1`）、paho-mqtt 2.2.0（uv venv） |
+| `tests/chaos/chaos_broker.py` | Toxiproxy 混沌：1 字节切片（raw/e2e）、低速慢消费者、QoS1 PUBACK 前 `reset_peer` |
+| `tests/leak/leak_check.py` | 资源泄漏门禁：多轮客户端后 FD 回基线、RSS 有界、broker 健康 |
+| `tests/bench/smoke_bench.py` | 连接/QoS1 吞吐/RSS 摸底（结果见 `docs/perf-baseline.md`） |
+| `tests/linux/verify-linux-docker.sh` | Docker 内 Linux 实机验证（build + 全部单测 + e2e） |
+| `scripts/verify-conformance.sh` | 净室一致性套件 + Mosquitto 校准 |
+| `scripts/mutant-check.sh` | 8 个植入故障变异体必须被对应测试杀死 |
+| `scripts/verify-clients.sh` / `verify-chaos.sh` / `verify-leak.sh` / `verify-upstream.sh` / `bench.sh` | 对应 P2 验收与摸底脚本 |
+| `scripts/verify-all.sh` | 全量验证总入口：verify-p1f + conformance + mutants + clients + chaos + leak + upstream |
+| `docs/verification.md` / `docs/perf-baseline.md` | P2 验证结果总览与性能摸底基线 |
 
 ## 测试
 
@@ -118,5 +129,15 @@ mosquitto_pub -h 127.0.0.1 -p 1883 -t 'a/b/c' -m hi
 - QoS 1 验收：`python3 tests/qos1/qos1_broker.py --bin ./tio`
 - QoS 2 验收：`python3 tests/qos2/qos2_broker.py --bin ./tio`
 - 持久会话验收：`python3 tests/sessions/sessions_broker.py --bin ./tio`
+- 公平/背压验收：`python3 tests/fairness/fairness_broker.py --bin ./tio`
+- 一致性套件：`scripts/verify-conformance.sh`（`tests/conformance/run.py --list` 查看 107 个测试；`--mosquitto` 校准）
+- 变异抽查：`scripts/mutant-check.sh`
+- 异构客户端：`scripts/verify-clients.sh`（paho-mqtt 自动用 `uv` 安装到临时 venv）
+- 混沌：`scripts/verify-chaos.sh`（需要 `toxiproxy-server`）
+- 资源泄漏：`scripts/verify-leak.sh`
+- 外部基线：`scripts/verify-upstream.sh`（克隆 paho.mqtt.testing 到 `~/.cache/tio-blood/`）
+- Linux 验证：`sh tests/linux/verify-linux-docker.sh`（需要 Docker）
+- 性能摸底：`scripts/bench.sh`
+- 全量：`scripts/verify-all.sh`（结果汇总见 `docs/verification.md`）
 - 公平/背压/分批验收：`python3 tests/fairness/fairness_broker.py --bin ./tio`
 - 单一门禁：`scripts/verify-core.sh`；`FUZZ_SECONDS=10 scripts/verify-p1f.sh`；`scripts/verify-all.sh`

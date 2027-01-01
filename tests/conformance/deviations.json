@@ -1,0 +1,21 @@
+{
+  "deviations": [
+    {
+      "target": "mosquitto",
+      "test": "connect_unsupported_protocol_level",
+      "ids": [
+        "MQTT-3.1.2-2"
+      ],
+      "reason": "Mosquitto 2.1.2 answers unknown protocol levels with a 3-byte MQTT 5 CONNACK (0x84 Unsupported Protocol Version) instead of the MQTT 3.1.1 CONNACK return code 0x01; tio follows 3.1.1."
+    },
+    {
+      "target": "mosquitto",
+      "test": "will_triggered_on_takeover",
+      "ids": [
+        "MQTT-3.1.2-8",
+        "MQTT-3.1.4-2"
+      ],
+      "reason": "Mosquitto 2.1.2 suppresses the existing connection's Will when the same ClientId takes the session over; MQTT-3.1.2-8 requires publishing the Will when the Network Connection is closed unless a DISCONNECT was received; tio publishes it."
+    }
+  ]
+}

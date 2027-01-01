@@ -1,6 +1,12 @@
 #!/bin/sh
-# Single entry point for the current verification gates.
+# Single entry point for the full verification pipeline.
 set -eu
 cd "$(dirname "$0")/.."
 scripts/verify-p1f.sh
+scripts/verify-conformance.sh
+scripts/mutant-check.sh
+scripts/verify-clients.sh
+scripts/verify-chaos.sh
+scripts/verify-leak.sh
+scripts/verify-upstream.sh
 echo "ok: verify-all"
