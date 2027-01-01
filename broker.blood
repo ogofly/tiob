@@ -13,6 +13,9 @@ pub const MAX_RETAINED_BYTES: u64 = 16777216
 pub const MAX_STORED_BYTES: u64 = 67108864
 pub const MAX_INFLIGHT: u64 = 20
 pub const RETRY_MS: u64 = 20000
+pub const MAX_QUEUED_BYTES: u64 = 1048576
+pub const SESSION_EXPIRY_MS: u64 = 86400000
+pub const MAX_OFFLINE_SESSIONS: u64 = 10000
 
 /// Kernel limits, set by the runtime at construction.
 pub struct Limits {
@@ -26,6 +29,9 @@ pub struct Limits {
     pub max_stored_bytes: u64
     pub max_inflight: u64
     pub retry_ms: u64
+    pub max_queued_bytes: u64
+    pub session_expiry_ms: u64
+    pub max_offline_sessions: u64
 }
 
 pub fn Limits.standard() -> Limits {
@@ -40,6 +46,9 @@ pub fn Limits.standard() -> Limits {
         max_stored_bytes: MAX_STORED_BYTES,
         max_inflight: MAX_INFLIGHT,
         retry_ms: RETRY_MS,
+        max_queued_bytes: MAX_QUEUED_BYTES,
+        session_expiry_ms: SESSION_EXPIRY_MS,
+        max_offline_sessions: MAX_OFFLINE_SESSIONS,
     }
 }
 
@@ -100,8 +109,16 @@ pub struct Message {
 
 /// One client's protocol state plus its byte buffers.
 pub struct Session {
+    /// Connection handle while an active connection is attached; 0 when offline.
     pub handle: u64,
     pub client_id: str,
+    /// True for clean=0 sessions that survive disconnect.
+    pub persistent: bool,
+    /// True while a persistent session has no attached connection.
+    pub offline: bool,
+    pub offline_since: u64,
+    pub offline_seq: u64,
+    pub expiry_token: u64,
     pub connected: bool,
     pub will: Option<Will>,
     pub filters: Vec<str>,
@@ -151,8 +168,9 @@ pub struct RetNode {
 @derive(Copy)
 struct TimerItem {
     due: u64,
-    handle: u64,
-    /// 0 = keepalive, 1 = QoS 1 retransmit.
+    /// Session slab slot; validity is also checked against a unique token.
+    slot: u64,
+    /// 0 = keepalive, 1 = QoS 1 retransmit, 2 = offline session expiry.
     kind: u8,
     pid: u16,
     token: u64,
@@ -174,7 +192,10 @@ pub struct Broker {
     priv by_handle: std.Map<u64, u64>,
     priv by_client: std.SecureMap<str, u64>,
     priv free_slots: Vec<u64>,
+    /// Count of active connections (offline persistent sessions are not counted).
     priv live_sessions: u64,
+    priv offline_sessions: u64,
+    priv next_offline_seq: u64,
     priv next_id: u64,
     priv stored: u64,
     priv sub_nodes: Vec<SubNode>,
@@ -214,6 +235,9 @@ priv fn copy_limits(l: Limits) -> Limits {
         max_stored_bytes: l.max_stored_bytes,
         max_inflight: l.max_inflight,
         retry_ms: l.retry_ms,
+        max_queued_bytes: l.max_queued_bytes,
+        session_expiry_ms: l.session_expiry_ms,
+        max_offline_sessions: l.max_offline_sessions,
     }
 }
 
@@ -244,6 +268,8 @@ pub fn Broker.new(limits: Limits, seed: [u8; 16]) -> Broker {
         by_client: std.SecureMap.with_key<str, u64>(key),
         free_slots: Vec.new(),
         live_sessions: 0,
+        offline_sessions: 0,
+        next_offline_seq: 0,
         next_id: 0,
         stored: 0,
         sub_nodes: sub_nodes,
@@ -271,6 +297,11 @@ priv fn empty_session() -> Session {
     Session {
         handle: 0,
         client_id: "",
+        persistent: false,
+        offline: false,
+        offline_since: 0,
+        offline_seq: 0,
+        expiry_token: 0,
         connected: false,
         will: .None,
         filters: Vec.new(),
@@ -317,6 +348,11 @@ pub fn open(mut b: Broker, handle: u64, now: u64) -> bool {
     let session = Session {
         handle: handle,
         client_id: "",
+        persistent: false,
+        offline: false,
+        offline_since: 0,
+        offline_seq: 0,
+        expiry_token: 0,
         connected: false,
         will: .None,
         filters: Vec.new(),
@@ -377,15 +413,125 @@ pub fn receive(mut b: Broker, handle: u64, data: [u8], now: u64) {
     } else {
         process_inbox(mut b, mut s, slot, now)
     }
-    schedule_keepalive(mut b, mut s)
+    schedule_keepalive(mut b, mut s, slot)
     put_slot(mut b, slot, move s)
     clean_timers(mut b)
 }
 
-/// The network connection is gone: publishes the will (unless DISCONNECT cleared it) and drops the session.
+/// The network connection is gone: clean=1 drops the session; clean=0 keeps it offline.
+/// An uncleared will (DISCONNECT clears it) is published.
 pub fn closed(mut b: Broker, handle: u64, now: u64) {
-    let .Some(s) = remove_session(mut b, handle) else { return }
-    fire_will(mut b, move s, now)
+    let .Some(slot) = find_slot(b, handle) else { return }
+    disconnect_slot(mut b, slot, now)
+}
+
+/// Detaches one active connection from its session.
+priv fn disconnect_slot(mut b: Broker, slot: u64, now: u64) {
+    if slot >= b.sessions.len() || !b.sessions[slot].alive {
+        return
+    }
+    if b.sessions[slot].persistent && !b.sessions[slot].offline {
+        let s = take_slot(mut b, slot)
+        let will_opt: Option<Will> = std.mem.replace(mut s.will, .None)
+        clear_connection_output(mut b, mut s)
+        let handle = s.handle
+        let mapped = b.by_handle.get_cloned(handle)
+        if mapped == .Some(slot) {
+            let _ = b.by_handle.remove(handle)
+            if b.live_sessions > 0 {
+                b.live_sessions -= 1
+            }
+        }
+        s.handle = 0
+        s.connected = false
+        s.offline = true
+        s.offline_since = now
+        b.next_offline_seq += 1
+        s.offline_seq = b.next_offline_seq
+        s.closing = false
+        s.keepalive = 0
+        s.timer_token = 0
+        b.next_timer_token += 1
+        let token = b.next_timer_token
+        s.expiry_token = token
+        let due = sat_add(now, b.limits.session_expiry_ms)
+        heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: 2, pid: 0, token: token })
+        b.offline_sessions += 1
+        put_slot(mut b, slot, move s)
+        enforce_offline_cap(mut b, slot)
+        publish_will(mut b, move will_opt, now)
+    } else {
+        let removed = remove_session_at(mut b, slot)
+        if removed is .Some(sess) {
+            let .Some(old) = removed else { return }
+            fire_will(mut b, move old, now)
+        }
+    }
+}
+
+/// Drops queued frames of an ending connection and deducts its control/QoS0 bytes from
+/// `stored_bytes`. Session inflight/waiting logical bytes and message refs stay accounted.
+priv fn clear_connection_output(mut b: Broker, mut s: Session) {
+    let frames = std.mem.replace(mut s.outbox, Vec.new())
+    for item in move frames {
+        release_frame(mut b, move item)
+    }
+    let rendered = s.outbox_len + s.inflight_out
+    let q1_rendered = s.outbox_qos1 + s.inflight_qos1
+    let ctrl = if rendered >= q1_rendered { rendered - q1_rendered } else { 0 }
+    if b.stored >= ctrl {
+        b.stored -= ctrl
+    } else {
+        b.stored = 0
+    }
+    s.outbox_len = 0
+    s.outbox_qos1 = 0
+    s.inflight_out = 0
+    s.inflight_qos1 = 0
+    let old_inbox = std.mem.replace(mut s.inbox, std.bytes.Bytes.new())
+    let _ = old_inbox
+}
+
+/// Removes the oldest offline session (excluding `keep_slot`) until the offline cap holds.
+priv fn enforce_offline_cap(mut b: Broker, keep_slot: u64) {
+    loop {
+        if b.offline_sessions <= b.limits.max_offline_sessions {
+            break
+        }
+        let candidate = oldest_offline_except(b, keep_slot)
+        if candidate is .None {
+            break
+        }
+        let .Some(slot) = candidate else { break }
+        let _ = remove_session_at(mut b, slot)
+    }
+}
+
+priv fn oldest_offline_except(b: Broker, keep_slot: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_since: u64 = 0
+    let best_seq: u64 = 0
+    for i in 0..b.sessions.len() {
+        if i == keep_slot || !b.sessions[i].alive || !b.sessions[i].offline {
+            continue
+        }
+        let since = b.sessions[i].offline_since
+        let seq = b.sessions[i].offline_seq
+        if best is .None || since < best_since || (since == best_since && seq < best_seq) {
+            best = .Some(i)
+            best_since = since
+            best_seq = seq
+        }
+    }
+    best
+}
+
+priv fn offline_expired(b: Broker, slot: u64, now: u64) -> bool {
+    if slot >= b.sessions.len() || !b.sessions[slot].alive || !b.sessions[slot].offline || !b.sessions[slot].persistent {
+        return false
+    }
+    let due = sat_add(b.sessions[slot].offline_since, b.limits.session_expiry_ms)
+    now >= due
 }
 
 /// Removes a session from all indexes and accounting; returns it with its will intact.
@@ -399,7 +545,12 @@ priv fn remove_session_at(mut b: Broker, slot: u64) -> Option<Session> {
         return .None
     }
     let s = take_slot(mut b, slot)
-    let _ = b.by_handle.remove(s.handle)
+    let active = false
+    let mapped_handle = b.by_handle.get_cloned(s.handle)
+    if mapped_handle == .Some(slot) {
+        let _ = b.by_handle.remove(s.handle)
+        active = true
+    }
     if !s.client_id.is_empty() {
         let mapped = b.by_client.get_cloned_str(s.client_id)
         if mapped == .Some(slot) {
@@ -430,6 +581,7 @@ priv fn remove_session_at(mut b: Broker, slot: u64) -> Option<Session> {
     for i in 0..s.filters.len() {
         bytes += s.filters[i].len()
     }
+    let was_offline = s.offline
     if b.stored >= bytes {
         b.stored -= bytes
     } else {
@@ -456,8 +608,15 @@ priv fn remove_session_at(mut b: Broker, slot: u64) -> Option<Session> {
     s.waiting_bytes = 0
     s.alive = false
     b.free_slots.push(slot)
-    if b.live_sessions > 0 {
-        b.live_sessions -= 1
+    if was_offline {
+        if b.offline_sessions > 0 {
+            b.offline_sessions -= 1
+        }
+    }
+    if active {
+        if b.live_sessions > 0 {
+            b.live_sessions -= 1
+        }
     }
     .Some(s)
 }
@@ -470,12 +629,8 @@ priv fn release_frame(mut b: Broker, move item: OutItem) {
     }
 }
 
-/// Drops a session; if it had a will (no DISCONNECT cleared it), stores and publishes it.
-priv fn fire_will(mut b: Broker, move s: Session, now: u64) {
-    if !s.connected {
-        return
-    }
-    let Session { will, .. } = move s
+/// Publishes a will if one is present; stored retained first, then routed live.
+priv fn publish_will(mut b: Broker, move will: Option<Will>, now: u64) {
     match move will {
         .Some(w) => {
             if w.retain {
@@ -487,6 +642,15 @@ priv fn fire_will(mut b: Broker, move s: Session, now: u64) {
         },
         .None => (),
     }
+}
+
+/// Drops a session; if it had a will (no DISCONNECT cleared it), stores and publishes it.
+priv fn fire_will(mut b: Broker, move s: Session, now: u64) {
+    if !s.connected {
+        return
+    }
+    let Session { will, .. } = move s
+    publish_will(mut b, move will, now)
 }
 
 /// Moves the pending outbound bytes out so the runtime can write them; reports them as inflight.
@@ -676,18 +840,18 @@ priv fn retry_delay(b: Broker) -> u64 {
 }
 
 /// Inserts a new inflight entry with a fresh timer and queues its first (DUP=0) frame.
-priv fn start_inflight(mut b: Broker, mut s: Session, msg: u64, retain: bool, logical: u64, pid: u16, now: u64) {
+priv fn start_inflight(mut b: Broker, mut s: Session, slot: u64, msg: u64, retain: bool, logical: u64, pid: u16, now: u64) {
     b.next_timer_token += 1
     let token = b.next_timer_token
     let due = sat_add(now, retry_delay(b))
     s.inflight.push(Inflight { pid: pid, msg: msg, retain: retain, logical: logical, due: due, token: token })
-    heap_push(mut b.timers, TimerItem { due: due, handle: s.handle, kind: 1, pid: pid, token: token })
+    heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: 1, pid: pid, token: token })
     push_qos1_frame(mut b, mut s, msg, retain, pid, false, logical)
 }
 
 /// Queues one QoS 1 delivery: directly inflight if a window slot is free, else FIFO waiting.
 /// Logical bytes (full PUBLISH frame length) are charged once to `stored_bytes` here.
-priv fn emit_qos1(mut b: Broker, mut s: Session, msg_id: u64, retain: bool, check_stored: bool, now: u64) {
+priv fn emit_qos1(mut b: Broker, mut s: Session, slot: u64, msg_id: u64, retain: bool, check_stored: bool, now: u64) {
     if s.closing {
         return
     }
@@ -706,7 +870,7 @@ priv fn emit_qos1(mut b: Broker, mut s: Session, msg_id: u64, retain: bool, chec
     if s.waiting.is_empty() && s.inflight.len() < b.limits.max_inflight {
         let pid_opt = alloc_pid(mut s)
         if pid_opt is .Some(pid) {
-            start_inflight(mut b, mut s, msg_id, retain, logical, pid, now)
+            start_inflight(mut b, mut s, slot, msg_id, retain, logical, pid, now)
             return
         }
     }
@@ -714,8 +878,33 @@ priv fn emit_qos1(mut b: Broker, mut s: Session, msg_id: u64, retain: bool, chec
     s.waiting_bytes += logical
 }
 
+/// Offline QoS 1 queueing: FIFO waiting only (no timers/frames). Drops the new message when
+/// either the per-session offline queue cap or the global stored cap would be exceeded.
+priv fn emit_qos1_offline(mut b: Broker, mut s: Session, msg_id: u64, retain: bool) {
+    if s.closing {
+        return
+    }
+    let topic_len = b.messages[msg_id].topic.len()
+    let payload_len = b.messages[msg_id].payload.len()
+    let logical = publish_qos1_frame_len(topic_len, payload_len)
+    let max_queued = b.limits.max_queued_bytes
+    if logical > max_queued || s.waiting_bytes > max_queued - logical {
+        return
+    }
+    let max_stored = b.limits.max_stored_bytes
+    let used = stored_bytes(b)
+    if logical > max_stored || used > max_stored - logical {
+        return
+    }
+    b.stored += logical
+    let refs = b.messages[msg_id].refs
+    b.messages[msg_id].refs = refs + 1
+    s.waiting.push(Waiting { msg: msg_id, retain: retain, logical: logical })
+    s.waiting_bytes += logical
+}
+
 /// Promotes queued QoS 1 deliveries FIFO while the inflight window has room.
-priv fn promote_waiting(mut b: Broker, mut s: Session, now: u64) {
+priv fn promote_waiting(mut b: Broker, mut s: Session, slot: u64, now: u64) {
     while !s.closing && !s.waiting.is_empty() && s.inflight.len() < b.limits.max_inflight {
         let pid_opt = alloc_pid(mut s)
         if pid_opt is .None {
@@ -732,7 +921,7 @@ priv fn promote_waiting(mut b: Broker, mut s: Session, now: u64) {
         } else {
             s.waiting_bytes = 0
         }
-        start_inflight(mut b, mut s, item.msg, item.retain, item.logical, pid, now)
+        start_inflight(mut b, mut s, slot, item.msg, item.retain, item.logical, pid, now)
     }
 }
 
@@ -839,6 +1028,26 @@ priv fn sub_update_qos(mut b: Broker, slot: u64, filter: str, qos: u8) {
     for j in 0..b.sub_nodes[node].subs.len() {
         if b.sub_nodes[node].subs[j].slot == slot {
             b.sub_nodes[node].subs[j].qos = qos
+        }
+    }
+}
+
+/// Moves a session's trie subscription entries from one slab slot to another.
+priv fn sub_rekey(mut b: Broker, old_slot: u64, new_slot: u64, filter: str) {
+    let levels = filter.split("/")
+    let node = 0
+    let i = 0
+    while i < levels.len() {
+        let lv = levels[i]
+        match b.sub_nodes[node].children.get_cloned_str(lv) {
+            .Some(child) => node = child,
+            .None => return,
+        }
+        i += 1
+    }
+    for j in 0..b.sub_nodes[node].subs.len() {
+        if b.sub_nodes[node].subs[j].slot == old_slot {
+            b.sub_nodes[node].subs[j].slot = new_slot
         }
     }
 }
@@ -1246,7 +1455,7 @@ priv fn ret_match_entries(b: Broker, filter: str) -> Vec<u64> {
     sorted
 }
 
-priv fn replay_retained(mut b: Broker, mut s: Session, filter: str, granted: u8, now: u64) {
+priv fn replay_retained(mut b: Broker, mut s: Session, slot: u64, filter: str, granted: u8, now: u64) {
     if s.closing {
         return
     }
@@ -1264,7 +1473,7 @@ priv fn replay_retained(mut b: Broker, mut s: Session, filter: str, granted: u8,
         if delivery_qos == 0 {
             emit_msg_checked(mut b, mut s, msg, true, false)
         } else {
-            emit_qos1(mut b, mut s, msg, true, false, now)
+            emit_qos1(mut b, mut s, slot, msg, true, false, now)
             // Retained replay is exempt from max_stored_bytes; bound waiting for QoS 1 by max_outbox.
             if s.waiting_bytes > b.limits.max_outbox {
                 s.closing = true
@@ -1291,17 +1500,30 @@ priv fn route_message(mut b: Broker, msg_id: u64, self_slot: u64, pub_qos: u8, n
         if slot >= b.sessions.len() || !b.sessions[slot].alive {
             continue
         }
+        let delivery_qos = if pub_qos < sub_qos { pub_qos } else { sub_qos }
+        if b.sessions[slot].offline {
+            if delivery_qos == 0 {
+                continue
+            }
+            let cl = take_slot(mut b, slot)
+            let k = 0
+            while k < n && !cl.closing {
+                emit_qos1_offline(mut b, mut cl, msg_id, false)
+                k += 1
+            }
+            put_slot(mut b, slot, move cl)
+            continue
+        }
         if !b.sessions[slot].connected || b.sessions[slot].closing {
             continue
         }
-        let delivery_qos = if pub_qos < sub_qos { pub_qos } else { sub_qos }
         let cl = take_slot(mut b, slot)
         let k = 0
         while k < n && !cl.closing {
             if delivery_qos == 0 {
                 emit_msg(mut b, mut cl, msg_id, false)
             } else {
-                emit_qos1(mut b, mut cl, msg_id, false, true, now)
+                emit_qos1(mut b, mut cl, slot, msg_id, false, true, now)
             }
             k += 1
         }
@@ -1319,7 +1541,7 @@ priv fn keepalive_due(s: Session) -> u64 {
 
 priv fn timer_less(a: TimerItem, b: TimerItem) -> bool {
     if a.due == b.due {
-        if a.handle == b.handle {
+        if a.slot == b.slot {
             if a.kind == b.kind {
                 if a.pid == b.pid {
                     a.token < b.token
@@ -1330,7 +1552,7 @@ priv fn timer_less(a: TimerItem, b: TimerItem) -> bool {
                 a.kind < b.kind
             }
         } else {
-            a.handle < b.handle
+            a.slot < b.slot
         }
     } else {
         a.due < b.due
@@ -1380,24 +1602,24 @@ priv fn heap_pop(mut h: Vec<TimerItem>) -> Option<TimerItem> {
     .Some(top)
 }
 
-priv fn schedule_keepalive(mut b: Broker, mut s: Session) {
+priv fn schedule_keepalive(mut b: Broker, mut s: Session, slot: u64) {
     b.next_timer_token += 1
     s.timer_token = b.next_timer_token
     let due = keepalive_due(s)
     if due != NO_DEADLINE {
-        heap_push(mut b.timers, TimerItem { due: due, handle: s.handle, kind: 0, pid: 0, token: s.timer_token })
+        heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: 0, pid: 0, token: s.timer_token })
     }
 }
 
 priv fn timer_valid(b: Broker, item: TimerItem) -> bool {
-    let .Some(slot) = find_slot(b, item.handle) else { return false }
+    let slot = item.slot
     if slot >= b.sessions.len() || !b.sessions[slot].alive {
         return false
     }
-    if !b.sessions[slot].connected || b.sessions[slot].closing {
-        return false
-    }
     if item.kind == 0 {
+        if !b.sessions[slot].connected || b.sessions[slot].offline || b.sessions[slot].closing {
+            return false
+        }
         if b.sessions[slot].timer_token != item.token || b.sessions[slot].keepalive == 0 {
             return false
         }
@@ -1405,6 +1627,9 @@ priv fn timer_valid(b: Broker, item: TimerItem) -> bool {
         return due == item.due
     }
     if item.kind == 1 {
+        if !b.sessions[slot].connected || b.sessions[slot].offline || b.sessions[slot].closing {
+            return false
+        }
         let idx = find_inflight(b.sessions[slot], item.pid)
         if idx is .Some(i) {
             let .Some(ii) = idx else { return false }
@@ -1412,6 +1637,16 @@ priv fn timer_valid(b: Broker, item: TimerItem) -> bool {
             return e.token == item.token && e.due == item.due
         }
         return false
+    }
+    if item.kind == 2 {
+        if !b.sessions[slot].offline || !b.sessions[slot].persistent {
+            return false
+        }
+        if b.sessions[slot].expiry_token != item.token {
+            return false
+        }
+        let due = sat_add(b.sessions[slot].offline_since, b.limits.session_expiry_ms)
+        return due == item.due
     }
     false
 }
@@ -1439,8 +1674,9 @@ pub fn deadline(mut b: Broker) -> u64 {
     }
 }
 
-/// Runs timers due at `now`: keepalive timeouts drop a client and fire its will;
-/// QoS 1 inflight timers append a DUP=1 copy and reschedule for `now + retry_ms`.
+/// Runs timers due at `now`: keepalive timeouts drop a client (and fire its will, keeping
+/// clean=0 sessions offline); QoS 1 inflight timers append a DUP=1 copy and reschedule;
+/// offline session expiry timers remove the stored session completely.
 pub fn tick(mut b: Broker, now: u64) {
     loop {
         clean_timers(mut b)
@@ -1457,17 +1693,9 @@ pub fn tick(mut b: Broker, now: u64) {
             continue
         }
         if item.kind == 0 {
-            let removed = remove_session(mut b, item.handle)
-            if removed is .Some(s) {
-                let .Some(sess) = removed else { continue }
-                fire_will(mut b, move sess, now)
-            }
+            disconnect_slot(mut b, item.slot, now)
         } else if item.kind == 1 {
-            let found = find_slot(b, item.handle)
-            if found is .None {
-                continue
-            }
-            let .Some(slot) = found else { continue }
+            let slot = item.slot
             let s = take_slot(mut b, slot)
             let idx_opt = find_inflight(s, item.pid)
             if idx_opt is .Some(i) {
@@ -1480,24 +1708,107 @@ pub fn tick(mut b: Broker, now: u64) {
                     s.inflight[i].token = token
                     push_qos1_frame(mut b, mut s, entry.msg, entry.retain, entry.pid, true, entry.logical)
                     if !s.closing {
-                        heap_push(mut b.timers, TimerItem { due: next_due, handle: s.handle, kind: 1, pid: entry.pid, token: token })
+                        heap_push(mut b.timers, TimerItem { due: next_due, slot: slot, kind: 1, pid: entry.pid, token: token })
                     }
                 }
             }
             put_slot(mut b, slot, move s)
+        } else if item.kind == 2 {
+            let _ = remove_session_at(mut b, item.slot)
         }
     }
 }
 
-priv fn find_client_slot(b: Broker, client_id: str, except_handle: u64) -> Option<u64> {
+/// Finds any live session (online or offline) mapped to `client_id`.
+priv fn find_client_slot(b: Broker, client_id: str) -> Option<u64> {
     let mapped = b.by_client.get_cloned_str(client_id)
     if mapped is .Some(slot) {
         let .Some(slot_id) = mapped else { return .None }
-        if slot_id < b.sessions.len() && b.sessions[slot_id].alive && b.sessions[slot_id].handle != except_handle {
+        if slot_id < b.sessions.len() && b.sessions[slot_id].alive {
             return .Some(slot_id)
         }
     }
     .None
+}
+
+/// Moves persistent state from `old` (taken from `old_slot`) into connection `s`, rekeys the
+/// subscription trie from `old_slot` to `new_slot`, and frees the old slab slot.
+priv fn adopt_persistent_state(mut b: Broker, mut s: Session, mut old: Session, old_slot: u64, new_slot: u64) {
+    let old_cid = std.mem.replace(mut old.client_id, "")
+    let prev_cid = std.mem.replace(mut s.client_id, move old_cid)
+    let _ = prev_cid
+    let old_filters = std.mem.replace(mut old.filters, Vec.new())
+    let prev_filters = std.mem.replace(mut s.filters, move old_filters)
+    let _ = prev_filters
+    let old_grants = std.mem.replace(mut old.grants, Vec.new())
+    let prev_grants = std.mem.replace(mut s.grants, move old_grants)
+    let _ = prev_grants
+    let old_inflight = std.mem.replace(mut old.inflight, Vec.new())
+    let prev_inflight = std.mem.replace(mut s.inflight, move old_inflight)
+    let _ = prev_inflight
+    let old_waiting = std.mem.replace(mut old.waiting, Vec.new())
+    let prev_waiting = std.mem.replace(mut s.waiting, move old_waiting)
+    let _ = prev_waiting
+    s.waiting_bytes = old.waiting_bytes
+    old.waiting_bytes = 0
+    s.next_pid = old.next_pid
+    old.next_pid = 1
+    for i in 0..s.filters.len() {
+        let f = s.filters[i].clone()
+        sub_rekey(mut b, old_slot, new_slot, f)
+    }
+    old.alive = false
+    b.free_slots.push(old_slot)
+}
+
+/// Adopts an offline persistent session's state into the new connection slot.
+priv fn adopt_offline(mut b: Broker, mut s: Session, slot: u64, old_slot: u64) {
+    let old = take_slot(mut b, old_slot)
+    adopt_persistent_state(mut b, mut s, mut old, old_slot, slot)
+    if b.offline_sessions > 0 {
+        b.offline_sessions -= 1
+    }
+}
+
+/// Takes over a live clean=0 session: fires the old connection's will, drops its queued
+/// control/QoS0 frames and connection handle, and moves the persistent state to `s`.
+priv fn adopt_online(mut b: Broker, mut s: Session, slot: u64, old_slot: u64, now: u64) {
+    let old = take_slot(mut b, old_slot)
+    let will_opt: Option<Will> = std.mem.replace(mut old.will, .None)
+    clear_connection_output(mut b, mut old)
+    let old_handle = old.handle
+    let mapped = b.by_handle.get_cloned(old_handle)
+    if mapped == .Some(old_slot) {
+        let _ = b.by_handle.remove(old_handle)
+        if b.live_sessions > 0 {
+            b.live_sessions -= 1
+        }
+    }
+    old.handle = 0
+    old.connected = false
+    old.offline = false
+    old.closing = false
+    old.keepalive = 0
+    old.timer_token = 0
+    old.expiry_token = 0
+    publish_will(mut b, move will_opt, now)
+    adopt_persistent_state(mut b, mut s, mut old, old_slot, slot)
+}
+
+/// Resends all inflight QoS 1 frames DUP=1 in order with fresh retry timers, then promotes
+/// waiting/offline queued entries FIFO while the inflight window has room.
+priv fn resend_inflight_and_promote(mut b: Broker, mut s: Session, slot: u64, now: u64) {
+    for i in 0..s.inflight.len() {
+        let entry = s.inflight[i]
+        b.next_timer_token += 1
+        let token = b.next_timer_token
+        let due = sat_add(now, retry_delay(b))
+        s.inflight[i].due = due
+        s.inflight[i].token = token
+        heap_push(mut b.timers, TimerItem { due: due, slot: slot, kind: 1, pid: entry.pid, token: token })
+        push_qos1_frame(mut b, mut s, entry.msg, entry.retain, entry.pid, true, entry.logical)
+    }
+    promote_waiting(mut b, mut s, slot, now)
 }
 
 priv fn process_inbox(mut b: Broker, mut s: Session, slot: u64, now: u64) {
@@ -1558,7 +1869,7 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                     loop {
                         b.next_id += 1
                         let candidate = "tio-${b.next_id}"
-                        if find_client_slot(b, candidate, s.handle).is_none() {
+                        if find_client_slot(b, candidate).is_none() {
                             cid = candidate
                             break
                         }
@@ -1569,27 +1880,52 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                     return
                 }
             }
-            // Take over: kick the existing connection with this client id.
-            loop {
-                let other = find_client_slot(b, cid, s.handle)
-                if other is .None {
-                    break
+            let eslot_opt: Option<u64> = find_client_slot(b, cid)
+            if eslot_opt is .Some(eslot) {
+                if offline_expired(b, eslot, now) {
+                    let _ = remove_session_at(mut b, eslot)
+                    eslot_opt = .None
                 }
-                let .Some(other_slot) = other else { break }
-                let removed = remove_session_at(mut b, other_slot)
-                if removed is .None {
-                    break
-                }
-                let .Some(os) = removed else { break }
-                fire_will(mut b, move os, now)
             }
-            s.client_id = cid
+            let resumed = false
+            if eslot_opt is .Some(eslot) {
+                if !clean && b.sessions[eslot].persistent {
+                    if b.sessions[eslot].offline {
+                        adopt_offline(mut b, mut s, slot, eslot)
+                    } else {
+                        adopt_online(mut b, mut s, slot, eslot, now)
+                    }
+                    resumed = true
+                } else {
+                    // clean=1 discards any existing session; clean=0 replacing a clean=1
+                    // connection also starts fresh. Online takeover fires the old will.
+                    let removed = remove_session_at(mut b, eslot)
+                    if removed is .Some(old) {
+                        let .Some(os) = removed else { return }
+                        fire_will(mut b, move os, now)
+                    }
+                }
+            }
             s.connected = true
+            s.offline = false
+            s.offline_since = 0
+            s.offline_seq = 0
+            s.expiry_token = 0
+            s.closing = false
             s.will = will
             s.keepalive = keepalive
-            b.stored += s.client_id.len()
-            b.by_client.insert(s.client_id.clone(), slot)
-            queue_connack(mut b, mut s, false, 0)
+            if resumed {
+                s.persistent = true
+                b.by_client.insert(s.client_id.clone(), slot)
+                queue_connack(mut b, mut s, true, 0)
+                resend_inflight_and_promote(mut b, mut s, slot, now)
+            } else {
+                s.client_id = cid
+                s.persistent = !clean
+                b.stored += s.client_id.len()
+                b.by_client.insert(s.client_id.clone(), slot)
+                queue_connack(mut b, mut s, false, 0)
+            }
         },
         .Publish { topic, payload, qos, retain, pkid } => {
             if !s.connected || qos == 2 {
@@ -1613,7 +1949,7 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                     if delivery_qos == 0 {
                         emit_msg(mut b, mut s, msg, false)
                     } else {
-                        emit_qos1(mut b, mut s, msg, false, true, now)
+                        emit_qos1(mut b, mut s, slot, msg, false, true, now)
                     }
                     k += 1
                 }
@@ -1667,7 +2003,7 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                 }
                 let filter = accepted[i].clone()
                 let granted = accepted_qos[i]
-                replay_retained(mut b, mut s, filter, granted, now)
+                replay_retained(mut b, mut s, slot, filter, granted, now)
             }
             cap(mut s, max_outbox)
         },
@@ -1711,7 +2047,7 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                     b.stored = 0
                 }
                 release_message(mut b, entry.msg)
-                promote_waiting(mut b, mut s, now)
+                promote_waiting(mut b, mut s, slot, now)
             }
         },
         .Pingreq => {
@@ -3663,4 +3999,645 @@ test "qos1 stored cap, retained replay exemption and outbox cap on retransmissio
     assert stored_bytes(r) == 17
     receive(mut r, 2, b"\x40\x02\x00\x01", 0)
     assert stored_bytes(r) == 7
+}
+
+// ---- P1d persistent session tests ----
+
+/// CONNECT with explicit clean flag and keepalive, no will.
+priv fn connect_mode_pkt(id: str, clean: bool, ka: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x10)
+    push_remaining(mut out, 12 + id.len())
+    out.push_u16_be(4)
+    out.push_str("MQTT")
+    out.push_byte(4)
+    out.push_byte(if clean { 2 } else { 0 })
+    out.push_u16_be(ka)
+    out.push_u16_be(id.len().to_u16())
+    out.push_str(id)
+    out
+}
+
+/// Persistent CONNECT with a QoS 0 will and keepalive 0.
+priv fn connect_persist_will_pkt(id: str, wtopic: str, wpayload: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let remaining = 12 + id.len() + 2 + wtopic.len() + 2 + wpayload.len()
+    out.push_byte(0x10)
+    push_remaining(mut out, remaining)
+    out.push_u16_be(4)
+    out.push_str("MQTT")
+    out.push_byte(4)
+    out.push_byte(0x04)
+    out.push_u16_be(0)
+    out.push_u16_be(id.len().to_u16())
+    out.push_str(id)
+    out.push_u16_be(wtopic.len().to_u16())
+    out.push_str(wtopic)
+    out.push_u16_be(wpayload.len().to_u16())
+    out.push_str(wpayload)
+    out
+}
+
+/// Opens a connection, connects it persistently (clean=0, keepalive 0), drains CONNACK.
+priv fn open_persistent(mut b: Broker, handle: u64, id: str, now: u64) {
+    assert open(mut b, handle, now)
+    receive(mut b, handle, connect_mode_pkt(id, false, 0), now)
+    let out = drain_out(mut b, handle)
+    assert out.len() == 4 && out.view_of()[0] == 0x20 && out.view_of()[3] == 0x00
+}
+
+/// Opens clean connection with keepalive 0 and drains CONNACK.
+priv fn open_clean(mut b: Broker, handle: u64, id: str, now: u64) {
+    assert open(mut b, handle, now)
+    receive(mut b, handle, connect_mode_pkt(id, true, 0), now)
+    let out = drain_out(mut b, handle)
+    assert out.len() == 4 && out.view_of()[0] == 0x20 && out.view_of()[3] == 0x00
+}
+
+priv fn connect_persist_sub(mut b: Broker, handle: u64, id: str, filter: str, now: u64) {
+    open_persistent(mut b, handle, id, now)
+    receive(mut b, handle, subscribe_pkt(1, filter, 1), now)
+    let out = drain_out(mut b, handle)
+    assert out.view_of().eq(b"\x90\x03\x00\x01\x01")
+}
+
+priv fn want_qos1_frame(topic: str, payload: [u8], retain: bool, dup: bool, pid: u16) -> std.bytes.Bytes {
+    let want = std.bytes.Bytes.new()
+    let d = if dup { Qos1Dup.Duplicate } else { Qos1Dup.Fresh }
+    push_publish_qos1(mut want, topic, payload, retain, d, pid)
+    want
+}
+
+test "persistent clean=0 session survives disconnect and clean=1 discards it" {
+    let limits = Limits { retry_ms: 60000, session_expiry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_persistent(mut b, 1, "p", 0)
+    receive(mut b, 1, subscribe_pkt(1, "a/#", 1), 0)
+    let s1 = drain_out(mut b, 1)
+    assert s1.view_of().eq(b"\x90\x03\x00\x01\x01")
+    assert stored_bytes(b) == 4
+    closed(mut b, 1, 100)
+    assert !has(b, 1)
+    assert stored_bytes(b) == 4
+    let slot1 = find_client_slot(b, "p") ?? 999
+    assert slot1 < b.sessions.len() && b.sessions[slot1].offline && b.sessions[slot1].persistent
+    assert deadline(mut b) == 60100
+
+    // Resume on a new connection: session_present=1 and subscription is intact.
+    assert open(mut b, 2, 200)
+    receive(mut b, 2, connect_mode_pkt("p", false, 0), 200)
+    let c2 = drain_out(mut b, 2)
+    assert c2.view_of().eq(b"\x20\x02\x01\x00")
+    assert stored_bytes(b) == 4
+    let slot2 = find_client_slot(b, "p") ?? 999
+    assert slot2 < b.sessions.len() && !b.sessions[slot2].offline && b.sessions[slot2].connected
+
+    open_clean(mut b, 3, "pub", 200)
+    receive(mut b, 3, publish_qos1_pkt("a/x", "hi", 1), 200)
+    assert drain_out(mut b, 3).view_of().eq(b"\x40\x02\x00\x01")
+    let f = drain_out(mut b, 2)
+    let want = want_qos1_frame("a/x", b"hi", false, false, 1)
+    assert f.view_of().eq(want.view_of())
+    receive(mut b, 2, b"\x40\x02\x00\x01", 200)
+    assert drain_out(mut b, 2).is_empty()
+
+    // clean=1 with the same client id kicks the online session and discards its state.
+    assert open(mut b, 4, 300)
+    receive(mut b, 4, connect_mode_pkt("p", true, 0), 300)
+    assert drain_out(mut b, 4).view_of().eq(b"\x20\x02\x00\x00")
+    assert !has(b, 2) && has(b, 4)
+    closed(mut b, 2, 350)
+    assert has(b, 4)
+    receive(mut b, 3, publish_qos1_pkt("a/x", "no", 2), 300)
+    let _ = drain_out(mut b, 3)
+    assert drain_out(mut b, 4).is_empty()
+
+    closed(mut b, 4, 400)
+    assert stored_bytes(b) == 3
+    assert b.by_client.len() == 1 && !b.by_client.contains_str("p") && b.sub_count == 0
+    closed(mut b, 3, 400)
+    assert stored_bytes(b) == 0 && b.by_client.len() == 0
+}
+
+test "offline queue FIFO drops QoS0 and enforces max_queued_bytes" {
+    let limits = Limits { max_queued_bytes: 20, max_inflight: 20, retry_ms: 60000, session_expiry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    connect_persist_sub(mut b, 1, "off", "k", 0)
+    closed(mut b, 1, 0)
+    open_clean(mut b, 2, "pub", 0)
+    assert stored_bytes(b) == 7 // off3 + filter1 + pub3
+
+    receive(mut b, 2, publish_qos1_pkt("k", "aaaa", 1), 0)
+    assert drain_out(mut b, 2).view_of().eq(b"\x40\x02\x00\x01")
+    assert stored_bytes(b) == 18 // + 11 logical
+    // QoS 0 is dropped for offline sessions (still a valid publish).
+    receive(mut b, 2, publish_pkt("k", "m0"), 0)
+    assert drain_out(mut b, 2).is_empty()
+    assert stored_bytes(b) == 18
+    // 11 + 11 > 20: drop the new message, keep the queue and publisher healthy.
+    receive(mut b, 2, publish_qos1_pkt("k", "bbbb", 2), 0)
+    assert drain_out(mut b, 2).view_of().eq(b"\x40\x02\x00\x02")
+    assert !is_closing(b, 2)
+    assert stored_bytes(b) == 18
+    // 11 + 9 == 20 fits exactly.
+    receive(mut b, 2, publish_qos1_pkt("k", "cc", 3), 0)
+    assert drain_out(mut b, 2).view_of().eq(b"\x40\x02\x00\x03")
+    assert stored_bytes(b) == 27
+
+    assert open(mut b, 3, 100)
+    receive(mut b, 3, connect_mode_pkt("off", false, 0), 100)
+    let out = drain_out(mut b, 3)
+    let want = std.bytes.Bytes.new()
+    want.push_bytes(b"\x20\x02\x01\x00")
+    push_publish_qos1(mut want, "k", b"aaaa", false, .Fresh, 1)
+    push_publish_qos1(mut want, "k", b"cc", false, .Fresh, 2)
+    assert out.view_of().eq(want.view_of())
+    receive(mut b, 3, b"\x40\x02\x00\x01", 100)
+    receive(mut b, 3, b"\x40\x02\x00\x02", 100)
+    assert drain_out(mut b, 3).is_empty()
+    assert stored_bytes(b) == 7
+    closed(mut b, 3, 200)
+    assert stored_bytes(b) == 7
+    closed(mut b, 2, 200)
+    assert stored_bytes(b) == 4 // offline session cid + filter
+    tick(mut b, 60200)
+    assert stored_bytes(b) == 0 && find_client_slot(b, "off").is_none()
+}
+
+test "offline queue drops new message on global stored_bytes cap" {
+    let limits = Limits { max_stored_bytes: 30, max_queued_bytes: 1000, max_inflight: 20, retry_ms: 60000, session_expiry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    connect_persist_sub(mut b, 1, "off", "k", 0)
+    closed(mut b, 1, 0)
+    open_clean(mut b, 2, "pub", 0)
+    assert stored_bytes(b) == 7
+
+    // 7 + PUBACK 4 + 11 = 22 fits; after the PUBACK is written stored=18.
+    receive(mut b, 2, publish_qos1_pkt("k", "aaaa", 1), 0)
+    let _ = drain_out(mut b, 2)
+    assert stored_bytes(b) == 18
+    // 18 + PUBACK 4 + 11 = 33 > 30: drop the new message, do not close anything.
+    receive(mut b, 2, publish_qos1_pkt("k", "bbbb", 2), 0)
+    assert drain_out(mut b, 2).view_of().eq(b"\x40\x02\x00\x02")
+    assert !is_closing(b, 2)
+    assert stored_bytes(b) == 18
+    // 18 + PUBACK 4 + 8 ("k"/"c") == 30 fits exactly.
+    receive(mut b, 2, publish_qos1_pkt("k", "c", 3), 0)
+    assert drain_out(mut b, 2).view_of().eq(b"\x40\x02\x00\x03")
+    assert stored_bytes(b) == 26
+
+    assert open(mut b, 3, 100)
+    receive(mut b, 3, connect_mode_pkt("off", false, 0), 100)
+    let out = drain_out(mut b, 3)
+    let want = std.bytes.Bytes.new()
+    want.push_bytes(b"\x20\x02\x01\x00")
+    push_publish_qos1(mut want, "k", b"aaaa", false, .Fresh, 1)
+    push_publish_qos1(mut want, "k", b"c", false, .Fresh, 2)
+    assert out.view_of().eq(want.view_of())
+    receive(mut b, 3, b"\x40\x02\x00\x01", 100)
+    receive(mut b, 3, b"\x40\x02\x00\x02", 100)
+    assert stored_bytes(b) == 7 // off3 + filter1 + pub3
+    closed(mut b, 3, 200)
+    closed(mut b, 2, 200)
+    assert stored_bytes(b) == 4
+    tick(mut b, 60200)
+    assert stored_bytes(b) == 0
+}
+
+test "offline queue duplicates overlapping subscriptions and drops QoS0" {
+    let limits = Limits { max_inflight: 2, retry_ms: 60000, session_expiry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_persistent(mut b, 1, "off", 0)
+    receive(mut b, 1, subscribe_pkt(1, "o/#", 1), 0)
+    let _ = drain_out(mut b, 1)
+    receive(mut b, 1, subscribe_pkt(2, "o/+", 1), 0)
+    let _ = drain_out(mut b, 1)
+    assert b.sub_count == 2
+    closed(mut b, 1, 0)
+    open_clean(mut b, 2, "pub", 0)
+
+    receive(mut b, 2, publish_qos1_pkt("o/x", "m", 1), 0)
+    let _ = drain_out(mut b, 2)
+    receive(mut b, 2, publish_pkt("o/x", "z"), 0)
+    assert drain_out(mut b, 2).is_empty()
+
+    assert open(mut b, 3, 100)
+    receive(mut b, 3, connect_mode_pkt("off", false, 0), 100)
+    let out = drain_out(mut b, 3)
+    let want = std.bytes.Bytes.new()
+    want.push_bytes(b"\x20\x02\x01\x00")
+    push_publish_qos1(mut want, "o/x", b"m", false, .Fresh, 1)
+    push_publish_qos1(mut want, "o/x", b"m", false, .Fresh, 2)
+    assert out.view_of().eq(want.view_of())
+    assert drain_out(mut b, 3).is_empty()
+    receive(mut b, 3, b"\x40\x02\x00\x01", 100)
+    receive(mut b, 3, b"\x40\x02\x00\x02", 100)
+    assert stored_bytes(b) == 12 // off3 + 2 filters(3 each) + pub3
+    closed(mut b, 3, 200)
+    closed(mut b, 2, 200)
+    tick(mut b, 60200)
+    assert stored_bytes(b) == 0
+}
+
+test "persistent reconnect resends inflight DUP=1 in order and promotes waiting" {
+    let limits = Limits { max_inflight: 2, retry_ms: 100, session_expiry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    connect_persist_sub(mut b, 1, "rt", "r", 1000)
+    open_clean(mut b, 2, "pub", 1000)
+    receive(mut b, 2, publish_qos1_pkt("r", "p1", 1), 1000)
+    let _ = drain_out(mut b, 2)
+    let f1 = drain_out(mut b, 1)
+    assert f1.view_of().eq(want_qos1_frame("r", b"p1", false, false, 1).view_of())
+    receive(mut b, 2, publish_qos1_pkt("r", "p2", 2), 1000)
+    let _ = drain_out(mut b, 2)
+    assert drain_out(mut b, 1).view_of().eq(want_qos1_frame("r", b"p2", false, false, 2).view_of())
+    receive(mut b, 2, publish_qos1_pkt("r", "p3", 3), 1000)
+    let _ = drain_out(mut b, 2)
+    assert drain_out(mut b, 1).is_empty() // p3 waits
+    assert deadline(mut b) == 1100
+
+    closed(mut b, 1, 1050)
+    assert !has(b, 1)
+    assert deadline(mut b) == 61050 // offline: retry timers are stale, expiry remains
+    tick(mut b, 1100)
+    assert find_client_slot(b, "rt") is .Some(_)
+    assert b.sessions[find_client_slot(b, "rt") ?? 999].outbox.is_empty()
+
+    assert open(mut b, 3, 2000)
+    receive(mut b, 3, connect_mode_pkt("rt", false, 0), 2000)
+    let out = drain_out(mut b, 3)
+    let want = std.bytes.Bytes.new()
+    want.push_bytes(b"\x20\x02\x01\x00")
+    push_publish_qos1(mut want, "r", b"p1", false, .Duplicate, 1)
+    push_publish_qos1(mut want, "r", b"p2", false, .Duplicate, 2)
+    assert out.view_of().eq(want.view_of())
+    assert drain_out(mut b, 3).is_empty()
+    assert deadline(mut b) == 2100
+    tick(mut b, 2099)
+    assert drain_out(mut b, 3).is_empty()
+    tick(mut b, 2100)
+    let rr = drain_out(mut b, 3)
+    let want_r = std.bytes.Bytes.new()
+    push_publish_qos1(mut want_r, "r", b"p1", false, .Duplicate, 1)
+    push_publish_qos1(mut want_r, "r", b"p2", false, .Duplicate, 2)
+    assert rr.view_of().eq(want_r.view_of())
+    assert deadline(mut b) == 2200
+
+    receive(mut b, 3, b"\x40\x02\x00\x01", 2150)
+    let f3 = drain_out(mut b, 3)
+    assert f3.view_of().eq(want_qos1_frame("r", b"p3", false, false, 3).view_of())
+    assert deadline(mut b) == 2200
+    receive(mut b, 3, b"\x40\x02\x00\x02", 2200)
+    receive(mut b, 3, b"\x40\x02\x00\x03", 2200)
+    assert drain_out(mut b, 3).is_empty()
+    assert stored_bytes(b) == 6 // rt2 + filter1 + pub3
+    closed(mut b, 3, 3000)
+    closed(mut b, 2, 3000)
+    assert stored_bytes(b) == 3
+    tick(mut b, 63000)
+    assert stored_bytes(b) == 0 && deadline(mut b) == NO_DEADLINE
+}
+
+test "offline session expiry timer removes state; online connections do not age" {
+    let limits = Limits { session_expiry_ms: 500, retry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    connect_persist_sub(mut b, 1, "exp", "e/#", 0)
+    assert stored_bytes(b) == 6
+    closed(mut b, 1, 100)
+    assert deadline(mut b) == 600
+    tick(mut b, 599)
+    assert find_client_slot(b, "exp") is .Some(_) && stored_bytes(b) == 6
+    tick(mut b, 600)
+    assert find_client_slot(b, "exp").is_none()
+    assert stored_bytes(b) == 0 && b.sub_count == 0 && b.by_client.len() == 0
+    assert deadline(mut b) == NO_DEADLINE
+
+    // Online session must not expire while connected.
+    connect_persist_sub(mut b, 2, "inline", "i/#", 1000)
+    tick(mut b, 1000000)
+    assert has(b, 2) && find_client_slot(b, "inline") is .Some(_)
+    assert !b.sessions[find_client_slot(b, "inline") ?? 999].offline
+    open_clean(mut b, 3, "pub", 1000000)
+    receive(mut b, 3, publish_qos1_pkt("i/x", "v", 1), 1000000)
+    let _ = drain_out(mut b, 3)
+    assert !drain_out(mut b, 2).is_empty()
+    receive(mut b, 2, b"\x40\x02\x00\x01", 1000000)
+
+    closed(mut b, 2, 1000100)
+    assert deadline(mut b) == 1000600
+    // Reconnect before expiry cancels the timer.
+    assert open(mut b, 4, 1000500)
+    receive(mut b, 4, connect_mode_pkt("inline", false, 0), 1000500)
+    assert drain_out(mut b, 4).view_of().eq(b"\x20\x02\x01\x00")
+    tick(mut b, 1000600)
+    assert has(b, 4)
+
+    // Expired at CONNECT time even if tick has not run: discarded, session_present=0.
+    closed(mut b, 4, 1001000)
+    assert open(mut b, 5, 1001500)
+    receive(mut b, 5, connect_mode_pkt("inline", false, 0), 1001500)
+    assert drain_out(mut b, 5).view_of().eq(b"\x20\x02\x00\x00")
+    receive(mut b, 3, publish_qos1_pkt("i/x", "gone", 2), 1001500)
+    let _ = drain_out(mut b, 3)
+    assert drain_out(mut b, 5).is_empty()
+    closed(mut b, 5, 1001600)
+    closed(mut b, 3, 1001600)
+    assert stored_bytes(b) == 6 // new inline session offline cid+filter
+    tick(mut b, 1002100)
+    assert stored_bytes(b) == 0
+}
+
+test "offline session cap evicts oldest deterministically and releases state" {
+    let limits = Limits { max_offline_sessions: 2, session_expiry_ms: 60000, retry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    connect_persist_sub(mut b, 1, "a", "fa", 100)
+    closed(mut b, 1, 100)
+    open_clean(mut b, 9, "pub", 100)
+    receive(mut b, 9, publish_qos1_pkt("fa", "x", 1), 100)
+    let _ = drain_out(mut b, 9)
+
+    connect_persist_sub(mut b, 2, "b", "fb", 100)
+    closed(mut b, 2, 100)
+    assert b.offline_sessions == 2
+    connect_persist_sub(mut b, 3, "c", "fc", 100)
+    closed(mut b, 3, 100)
+    // Same offline_since is broken by disconnect order: "a" was first and is evicted.
+    assert find_client_slot(b, "a").is_none()
+    assert find_client_slot(b, "b") is .Some(_) && find_client_slot(b, "c") is .Some(_)
+    assert b.offline_sessions == 2 && b.sub_count == 2
+    assert sub_match_counts(b, "fa").len() == 0
+    assert sub_match_counts(b, "fb").len() == 1
+    assert !b.messages[0].alive // queued message ref released with the evicted session
+    assert stored_bytes(b) == 9 // pub3 + b3 + c3
+
+    closed(mut b, 9, 100)
+    assert stored_bytes(b) == 6
+    tick(mut b, 60100)
+    assert stored_bytes(b) == 0 && b.by_client.len() == 0 && b.sub_count == 0
+    assert deadline(mut b) == NO_DEADLINE
+}
+
+test "takeover resumes persistent state, discards clean sessions, old handle is harmless" {
+    let limits = Limits { max_inflight: 1, retry_ms: 60000, session_expiry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    connect_persist_sub(mut b, 1, "take", "tk", 1000)
+    open_clean(mut b, 2, "pub", 1000)
+    receive(mut b, 2, publish_qos1_pkt("tk", "m1", 1), 1000)
+    let _ = drain_out(mut b, 2)
+    assert drain_out(mut b, 1).view_of().eq(want_qos1_frame("tk", b"m1", false, false, 1).view_of())
+    receive(mut b, 2, publish_qos1_pkt("tk", "m2", 2), 1000)
+    let _ = drain_out(mut b, 2)
+    assert drain_out(mut b, 1).is_empty()
+
+    // clean=0 takeover: old closed, session resumed, inflight resent DUP=1, waiting stays.
+    assert open(mut b, 3, 1500)
+    receive(mut b, 3, connect_mode_pkt("take", false, 0), 1500)
+    let out = drain_out(mut b, 3)
+    let want = std.bytes.Bytes.new()
+    want.push_bytes(b"\x20\x02\x01\x00")
+    push_publish_qos1(mut want, "tk", b"m1", false, .Duplicate, 1)
+    assert out.view_of().eq(want.view_of())
+    assert !has(b, 1) && has(b, 3)
+    // Late cleanup of the kicked handle must not touch the resumed session.
+    closed(mut b, 1, 1500)
+    assert has(b, 3)
+    receive(mut b, 3, b"\x40\x02\x00\x01", 1500)
+    assert drain_out(mut b, 3).view_of().eq(want_qos1_frame("tk", b"m2", false, false, 2).view_of())
+
+    // clean=1 takeover with same client id discards the persistent session.
+    assert open(mut b, 4, 2000)
+    receive(mut b, 4, connect_mode_pkt("take", true, 0), 2000)
+    assert drain_out(mut b, 4).view_of().eq(b"\x20\x02\x00\x00")
+    assert !has(b, 3) && has(b, 4)
+    closed(mut b, 3, 2000)
+    assert has(b, 4)
+    receive(mut b, 2, publish_qos1_pkt("tk", "m3", 3), 2000)
+    let _ = drain_out(mut b, 2)
+    assert drain_out(mut b, 4).is_empty()
+
+    // clean=0 replacing an online clean=1 session starts fresh (present=0).
+    receive(mut b, 4, subscribe_pkt(1, "c", 1), 2000)
+    let _ = drain_out(mut b, 4)
+    assert open(mut b, 5, 3000)
+    receive(mut b, 5, connect_mode_pkt("take", false, 0), 3000)
+    assert drain_out(mut b, 5).view_of().eq(b"\x20\x02\x00\x00")
+    assert !has(b, 4) && has(b, 5)
+    receive(mut b, 2, publish_qos1_pkt("c", "no", 4), 3000)
+    let _ = drain_out(mut b, 2)
+    assert drain_out(mut b, 5).is_empty()
+    closed(mut b, 5, 3100)
+    closed(mut b, 2, 3100)
+    assert stored_bytes(b) == 4 // fresh persistent "take" cid only
+    tick(mut b, 63100)
+    assert stored_bytes(b) == 0
+}
+
+test "will firing on abnormal disconnect keeps the persistent session offline" {
+    let limits = Limits { retry_ms: 60000, session_expiry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_clean(mut b, 1, "watch", 0)
+    receive(mut b, 1, subscribe_pkt(1, "w/#", 1), 0)
+    let _ = drain_out(mut b, 1)
+
+    assert open(mut b, 2, 100)
+    receive(mut b, 2, connect_persist_will_pkt("wp", "w/x", "bye"), 100)
+    let _ = drain_out(mut b, 2)
+    receive(mut b, 2, subscribe_pkt(2, "s/#", 1), 100)
+    let _ = drain_out(mut b, 2)
+    assert stored_bytes(b) == 13 // watch5+filter3 + wp2+filter3
+
+    closed(mut b, 2, 200) // abnormal: will fires, session stays offline
+    let will = drain_out(mut b, 1)
+    let want_will = std.bytes.Bytes.new()
+    push_publish(mut want_will, "w/x", b"bye", false)
+    assert will.view_of().eq(want_will.view_of())
+    let sslot = find_client_slot(b, "wp") ?? 999
+    assert sslot < b.sessions.len() && b.sessions[sslot].offline && b.sessions[sslot].persistent
+    assert stored_bytes(b) == 13
+
+    assert open(mut b, 3, 300)
+    receive(mut b, 3, connect_mode_pkt("wp", false, 0), 300)
+    assert drain_out(mut b, 3).view_of().eq(b"\x20\x02\x01\x00")
+    receive(mut b, 1, publish_qos1_pkt("s/x", "ok", 1), 300)
+    let _ = drain_out(mut b, 1)
+    assert drain_out(mut b, 3).view_of().eq(want_qos1_frame("s/x", b"ok", false, false, 1).view_of())
+    receive(mut b, 3, b"\x40\x02\x00\x01", 300)
+
+    // Normal DISCONNECT clears the will but still preserves the session offline.
+    assert open(mut b, 4, 400)
+    receive(mut b, 4, connect_persist_will_pkt("nw", "w/z", "no"), 400)
+    let _ = drain_out(mut b, 4)
+    receive(mut b, 4, b"\xe0\x00", 400)
+    closed(mut b, 4, 400)
+    assert drain_out(mut b, 1).is_empty()
+    let nslot = find_client_slot(b, "nw") ?? 999
+    assert nslot < b.sessions.len() && b.sessions[nslot].offline
+    assert open(mut b, 5, 500)
+    receive(mut b, 5, connect_mode_pkt("nw", false, 0), 500)
+    assert drain_out(mut b, 5).view_of().eq(b"\x20\x02\x01\x00")
+    closed(mut b, 5, 600)
+    closed(mut b, 3, 600)
+    closed(mut b, 1, 600)
+    tick(mut b, 60600)
+    assert stored_bytes(b) == 0
+}
+
+test "persistent takeover fires old connection's will and keeps session state" {
+    let limits = Limits { retry_ms: 60000, session_expiry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_clean(mut b, 1, "watch", 0)
+    receive(mut b, 1, subscribe_pkt(1, "w/#", 1), 0)
+    let _ = drain_out(mut b, 1)
+    assert open(mut b, 2, 100)
+    receive(mut b, 2, connect_persist_will_pkt("pv", "w/x", "bye"), 100)
+    let _ = drain_out(mut b, 2)
+    receive(mut b, 2, subscribe_pkt(2, "p", 1), 100)
+    let _ = drain_out(mut b, 2)
+
+    assert open(mut b, 3, 200)
+    receive(mut b, 3, connect_mode_pkt("pv", false, 0), 200)
+    assert drain_out(mut b, 3).view_of().eq(b"\x20\x02\x01\x00")
+    let will = drain_out(mut b, 1)
+    let want_will = std.bytes.Bytes.new()
+    push_publish(mut want_will, "w/x", b"bye", false)
+    assert will.view_of().eq(want_will.view_of())
+    assert !has(b, 2) && has(b, 3)
+    closed(mut b, 2, 200)
+    assert has(b, 3)
+    receive(mut b, 1, publish_qos1_pkt("p", "ok", 1), 200)
+    let _ = drain_out(mut b, 1)
+    assert drain_out(mut b, 3).view_of().eq(want_qos1_frame("p", b"ok", false, false, 1).view_of())
+    receive(mut b, 3, b"\x40\x02\x00\x01", 200)
+    closed(mut b, 3, 300)
+    closed(mut b, 1, 300)
+    tick(mut b, 60300)
+    assert stored_bytes(b) == 0
+}
+
+test "timer heap mixes keepalive, retransmit and expiry deadlines" {
+    let limits = Limits { max_inflight: 2, retry_ms: 1000, session_expiry_ms: 5000, max_offline_sessions: 10, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_persistent(mut b, 1, "exp", 0)
+    receive(mut b, 1, subscribe_pkt(1, "e", 1), 0)
+    let _ = drain_out(mut b, 1)
+    closed(mut b, 1, 100) // expiry due 5100
+    assert deadline(mut b) == 5100
+
+    assert open(mut b, 2, 200)
+    receive(mut b, 2, connect_mode_pkt("sub", false, 4), 200) // keepalive due 6200
+    let _ = drain_out(mut b, 2)
+    receive(mut b, 2, subscribe_pkt(1, "t", 1), 200)
+    let _ = drain_out(mut b, 2)
+    open_clean(mut b, 3, "pub", 300)
+    receive(mut b, 3, publish_qos1_pkt("t", "a", 1), 300) // retransmit due 1300
+    let _ = drain_out(mut b, 3)
+    let _ = drain_out(mut b, 2)
+    assert deadline(mut b) == 1300
+
+    tick(mut b, 1300)
+    let r = drain_out(mut b, 2)
+    assert r.view_of().eq(want_qos1_frame("t", b"a", false, true, 1).view_of())
+    assert deadline(mut b) == 2300
+    receive(mut b, 2, b"\x40\x02\x00\x01", 1400)
+    assert drain_out(mut b, 2).is_empty()
+    assert deadline(mut b) == 5100
+
+    tick(mut b, 5100)
+    assert find_client_slot(b, "exp").is_none()
+    assert deadline(mut b) == 7400 // PUBACK at 1400 refreshed keepalive (4s -> 6000ms)
+    tick(mut b, 7399)
+    assert has(b, 2)
+    tick(mut b, 7400)
+    assert !has(b, 2) // keepalive timeout drops cleanly
+}
+
+test "stale timers do not validate after slot or handle reuse" {
+    let limits = Limits { session_expiry_ms: 500, retry_ms: 1000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    connect_persist_sub(mut b, 1, "old", "o", 0)
+    closed(mut b, 1, 0) // expiry timer slot A due 500
+    assert open(mut b, 2, 100)
+    receive(mut b, 2, connect_mode_pkt("old", false, 0), 100)
+    assert drain_out(mut b, 2).view_of().eq(b"\x20\x02\x01\x00")
+    // Old expiry timer for the freed slot is now stale; reuse slots with new sessions.
+    open_clean(mut b, 3, "x", 200)
+    tick(mut b, 500)
+    assert has(b, 2) && has(b, 3)
+    assert find_client_slot(b, "old") is .Some(_)
+
+    assert open(mut b, 4, 300)
+    receive(mut b, 4, connect_mode_pkt("ka", true, 10), 300) // keepalive due 15300
+    let _ = drain_out(mut b, 4)
+    closed(mut b, 4, 400) // frees slot; stale keepalive timer remains
+    assert open(mut b, 4, 450)
+    receive(mut b, 4, connect_mode_pkt("ka2", true, 0), 450)
+    let _ = drain_out(mut b, 4)
+    tick(mut b, 15300)
+    assert has(b, 4)
+    closed(mut b, 4, 15400)
+    closed(mut b, 3, 15400)
+    closed(mut b, 2, 15400)
+    tick(mut b, 16000)
+    assert stored_bytes(b) == 0
+}
+
+test "offline sessions do not occupy max_sessions connection slots" {
+    let limits = Limits { max_sessions: 2, max_offline_sessions: 10, session_expiry_ms: 60000, retry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    connect_persist_sub(mut b, 1, "off", "t", 0)
+    closed(mut b, 1, 10)
+    assert stored_bytes(b) == 4 // "off"3 + "t"1
+    assert b.live_sessions == 0
+
+    assert open(mut b, 2, 20)
+    receive(mut b, 2, connect_mode_pkt("c1", true, 0), 20)
+    let _ = drain_out(mut b, 2)
+    assert open(mut b, 3, 20)
+    receive(mut b, 3, connect_mode_pkt("c2", true, 0), 20)
+    let _ = drain_out(mut b, 3)
+    assert b.live_sessions == 2
+    assert !open(mut b, 4, 20) // active connection cap still enforced
+    closed(mut b, 2, 30)
+    assert b.live_sessions == 1
+    open_clean(mut b, 4, "c3", 30)
+    closed(mut b, 3, 40)
+    closed(mut b, 4, 40)
+    assert b.live_sessions == 0 && stored_bytes(b) == 4
+
+    assert open(mut b, 5, 50)
+    receive(mut b, 5, connect_mode_pkt("off", false, 0), 50)
+    assert drain_out(mut b, 5).view_of().eq(b"\x20\x02\x01\x00")
+    assert stored_bytes(b) == 4 // client id/filter not double counted on resume
+    closed(mut b, 5, 60)
+    tick(mut b, 60060)
+    assert stored_bytes(b) == 0 && b.by_client.len() == 0
+}
+
+test "empty offline clean=0 sessions count toward offline cap" {
+    let limits = Limits { max_offline_sessions: 1, session_expiry_ms: 60000, retry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(limits, test_seed())
+    open_persistent(mut b, 1, "e1", 0)
+    closed(mut b, 1, 0)
+    assert b.offline_sessions == 1 && stored_bytes(b) == 2
+    open_persistent(mut b, 2, "e2", 1)
+    closed(mut b, 2, 1)
+    assert find_client_slot(b, "e1").is_none()
+    assert find_client_slot(b, "e2") is .Some(_)
+    assert b.offline_sessions == 1 && stored_bytes(b) == 2
+
+    assert open(mut b, 3, 2)
+    receive(mut b, 3, connect_mode_pkt("e1", false, 0), 2)
+    assert drain_out(mut b, 3).view_of().eq(b"\x20\x02\x00\x00")
+    assert open(mut b, 4, 3)
+    receive(mut b, 4, connect_mode_pkt("e2", false, 0), 3)
+    assert drain_out(mut b, 4).view_of().eq(b"\x20\x02\x01\x00")
+    assert stored_bytes(b) == 4
+
+    closed(mut b, 3, 4)
+    closed(mut b, 4, 4)
+    assert find_client_slot(b, "e1").is_none()
+    assert find_client_slot(b, "e2") is .Some(_)
+    assert b.offline_sessions == 1 && stored_bytes(b) == 2
+    tick(mut b, 60004)
+    assert stored_bytes(b) == 0 && b.by_client.len() == 0
 }

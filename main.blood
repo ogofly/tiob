@@ -56,6 +56,9 @@ pub fn limits_from_env() -> Limits needs { std.sys.Env } fails { BadEnv } {
     let max_stored_bytes = env_positive("TIO_MAX_STORED_BYTES", base.max_stored_bytes)?
     let max_inflight = env_positive("TIO_MAX_INFLIGHT", base.max_inflight)?
     let retry_ms = env_positive("TIO_RETRY_MS", base.retry_ms)?
+    let max_queued_bytes = env_positive("TIO_MAX_QUEUED_BYTES", base.max_queued_bytes)?
+    let session_expiry_ms = env_positive("TIO_SESSION_EXPIRY_MS", base.session_expiry_ms)?
+    let max_offline_sessions = env_positive("TIO_MAX_OFFLINE_SESSIONS", base.max_offline_sessions)?
     Limits {
         max_packet: max_packet,
         max_outbox: max_outbox,
@@ -67,6 +70,9 @@ pub fn limits_from_env() -> Limits needs { std.sys.Env } fails { BadEnv } {
         max_stored_bytes: max_stored_bytes,
         max_inflight: max_inflight,
         retry_ms: retry_ms,
+        max_queued_bytes: max_queued_bytes,
+        session_expiry_ms: session_expiry_ms,
+        max_offline_sessions: max_offline_sessions,
     }
 }
 

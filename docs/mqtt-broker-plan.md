@@ -8,8 +8,8 @@
 
 ## 核心目标
 
-- 3.1.1 协议正确：CONNECT/CONNACK、PUBLISH、PUBACK、SUBSCRIBE/SUBACK、UNSUBSCRIBE/UNSUBACK、PINGREQ/PINGRESP、DISCONNECT
-- QoS 0/1 双向正确；QoS 2 暂缓（订阅请求授予 1；入站 QoS 2 PUBLISH 断开；遗嘱 QoS 2 按上限 1 投递，写文档）
+- 3.1.1 协议正确：CONNECT/CONNACK、PUBLISH、PUBACK、PUBREC/PUBREL/PUBCOMP、SUBSCRIBE/SUBACK、UNSUBSCRIBE/UNSUBACK、PINGREQ/PINGRESP、DISCONNECT
+- QoS 0/1/2 双向正确（QoS 2 原暂缓；因它迫使 SUBACK 降级、遗嘱/retained 截断、入站 QoS2 断开和 diff allowlist 等临时特例，反而让校验更难，现纳入实现）
 - 会话：clean session、进程内持久会话、inflight 窗口与重传、离线队列、keepalive 1.5×、遗嘱、retained、client id 顶替
 - 内核纯：协议内核不碰 socket/文件/时钟/随机，时间 `now` 注入，可确定性重放；运行时只做 poll + 收发
 - 行为以 Mosquitto 2.1.2 为对照（差分测试），差异有清单
@@ -49,14 +49,15 @@ main.blood                   示例入口
 2. CONNACK：`session_present` 仅在 clean=0 且已有会话时为 1；失败 CONNACK 后关闭
 3. keepalive：1.5× 无任何报文断开并触发遗嘱；keepalive=0 不超时
 4. 遗嘱：异常断连/超时/协议错误/被顶替触发；正常 DISCONNECT 清除；will retain 入 retained 库；空 payload 合法
-5. PUBLISH：发布主题非空、不含通配符；QoS 0 无 packet id 且 DUP=0；QoS 1/2 packet id 非 0；QoS 2 入站断开
+5. PUBLISH：发布主题非空、不含通配符；QoS 0 无 packet id 且 DUP=0；QoS 1/2 packet id 非 0
 6. QoS 1：入站先提交再 PUBACK；出站 packet id 分配/回收、inflight 窗口、PUBACK、超时重传 DUP=1、重连重传；投递 QoS = min(发布, 订阅)
-7. retained：空 payload 清除且仍转发给现有订阅者；实时投递 retain=0；新订阅 retain=1；重复订阅同 filter 重新补发；取消订阅后不再投递；`$` 主题规则
+6b. QoS 2（原暂缓，现纳入）：入站 PUBLISH→PUBREC（同 pid 重复 PUBLISH 不重复投递），PUBREL→PUBCOMP 后转发（对齐 Mosquitto：收到 PUBREL 转发）；重复/未知 PUBREL 回 PUBCOMP；非法 flags 断开；出站 PUBLISH→PUBREC→PUBREL→PUBCOMP，超时重传（PUBLISH DUP=1 / PUBREL），重连恢复状态；与 QoS 1 共用窗口/pid；clean=0 保留未完成入站/出站 QoS 2 状态；SUBACK 原样授予请求 QoS（0/1/2）
+7. retained：存发布 QoS（0/1/2），补发按 min(存 QoS, 授予 QoS)；空 payload 清除且仍转发给现有订阅者；实时投递 retain=0；新订阅 retain=1；重复订阅同 filter 重新补发；取消订阅后不再投递；`$` 主题规则
 8. SUBSCRIBE/UNSUBSCRIBE：flags 校验；非法过滤器断开（同 Mosquitto）；至少一个 filter；重复订阅替换 QoS；多 filter 逐个回码；UNSUBSCRIBE 未订阅也回 UNSUBACK
 9. 重叠订阅：每个匹配订阅各发一份（同 Mosquitto，3.1.1 允许）
 10. 分片/粘包/空读：任意切分与合并的报文流结果一致；大包（>4 KiB）多轮读写正确；超限包断开
 11. 畸形包：保留类型、错误 flags、剩余长度 >4 字节、越界长度、非法 UTF-8/NUL 主题、主题含通配符
-12. 会话：clean=1 重连无会话；clean=0 保留订阅与 inflight，`session_present=1`；离线只排队 QoS 1（上限/溢出策略明确）；同 client id 新连接顶替旧连接；超出上限的 outbox/队列断开或丢弃策略明确
+12. 会话：clean=1 重连无会话；clean=0 保留订阅、QoS 1/2 出站 inflight 与等待队列、入站 QoS 2 未完成状态，`session_present=1`；离线排队 QoS 1/2（上限/溢出策略明确）；同 client id 新连接顶替旧连接；超出上限的 outbox/队列断开或丢弃策略明确
 13. 顺序与去重：同连接同主题 FIFO；重连重传保持顺序；QoS 1 可能重复（至少一次）写文档
 
 ## 质量门禁（3.1.1 核心版）
@@ -66,7 +67,7 @@ main.blood                   示例入口
 | 层 | 本轮（3.1.1 核心）怎么做 | 暂不做 / 说明 |
 |---|---|---|
 | 规范一致性 | ① 从 OASIS 3.1.1 规范整理 `MQTT-x.y.z-n` 语句清单与覆盖矩阵；② `tests/conformance/` 净室套件（Python 标准库 + 原始 socket，`@covers` 标条款，输出 JSON：条款号 + 实际收发 hex + 重跑命令）；③ 引入 paho.mqtt.testing `client_test.py`（3.1.1）+ Mosquitto `test/broker/` 中适用 3.1.1 的脚本做外部基线（薄包装启动 `./tio`，不适用项列 skip 原因）；④ `tests/upstream/` 固定 commit/哈希 | mqtt5-conformance 只测 MQTT 5.0，留到后置；Mosquitto 整套里 MQTT5/桥接/持久化/插件用例不跑 |
-| 差分测试 | `tests/diff/`：同时启动 Mosquitto 2.1.2 与 `./tio`，同一原始字节流（合法包、错误 Remaining Length、非法 UTF-8/NUL、乱序 flags、边界值）发两边，比对回包、是否断开、转发结果；差异进 allowlist（QoS2、MQTT5/3.1、非法过滤器断开、重叠订阅等，写明依据） | 随机差分 fuzz 先做固定用例集，P2 有余力再加随机变异 |
+| 差分测试 | `tests/diff/`：同时启动 Mosquitto 2.1.2 与 `./tio`，同一原始字节流（合法包、错误 Remaining Length、非法 UTF-8/NUL、乱序 flags、边界值、QoS 0/1/2 全流程）发两边，比对回包、是否断开、转发结果；allowlist 只剩协议版本不支持（MQTT5/3.1）两条有据可查的差异 | 随机差分 fuzz 先做固定用例集，P2 有余力再加随机变异 |
 | 异构客户端 | 必跑 `mosquitto_pub`/`mosquitto_sub`（3.1.1）；`mqttx` CLI（`-V 3.1.1`）补充；P2 至少再加一个非 mosquitto 客户端（paho-python 或 paho-go，本机有 uv/Go） | 不写自研客户端来自测 |
 | 畸形包 / Fuzz | ① Blood 属性测试 `blood test --fuzz`（记录 seed 可复现）+ `core_tests.blood` 随机字节喂 `peek_frame/parse_packet/receive`：不 trap、不超限、输出始终是可解析的服务端报文；② `tests/fuzz/` Python 变异器（随机字节 + 合法包变异）轰炸 `./tio`，断言进程存活、内存/FD 有界、之后仍能正常服务；失败保留最小输入 | Blood 没有 libFuzzer/AFL 集成；mqtt_fuzz/AFLNet 以 MQTT 5 为主，先用自建变异器 |
 | 混沌 / 时序 | Toxiproxy 2.13（已装：`/opt/homebrew/opt/toxiproxy/bin/toxiproxy-server` + `toxiproxy-cli`，HTTP API `127.0.0.1:8474`）+ `tests/chaos/` 脚本：① `slicer`（1 字节切片 + 延迟）跑全部 e2e；② `bandwidth` 限速/慢读制造慢消费者，验证 outbox 上限断开且不拖累别人；③ `timeout` / `reset_peer` 在 QoS1 PUBACK 前强制 RST，验证重连 DUP 重传（P1c 后）；④ keepalive 1.5× 边界用假时钟 | 崩溃恢复（SIGKILL 重启零丢失）在 P3 持久化后做 |
@@ -79,7 +80,7 @@ main.blood                   示例入口
 - **M0 已过**：内核拆分、确定性回放、纯性检查
 - **M1 = P1a**：握手/保活/遗嘱/retained/QoS0/畸形包；随机字节 fuzz 60s 0 crash；Mosquitto 差分通过
 - **M2 = P1b + P1c**：trie/slab/上限 + QoS1；差分 + 属性不变量通过
-- **M3 = P1d**：持久会话/离线队列/顶替/会话过期
+- **M3 = P1d + QoS 2**：持久会话/离线队列/顶替/会话过期 + QoS 2 双向与状态恢复；diff allowlist 仅剩版本差异（2 条）
 - **M4 = P2**：3.1.1 净室套件 + 外部基线（paho 3.1.1 / Mosquitto 子集）+ 差分固化 + 1 字节 slicer + 慢消费者 + 泄漏门禁 + 至少一个非 mosquitto 客户端 + Linux 实机
 
 ## 阶段
@@ -98,9 +99,10 @@ main.blood                   示例入口
 - [x] P1a QoS 0 细节：CONNECT/keepalive/遗嘱/retained/SUBSCRIBE 校验/畸形包/上限，全部补测试；与 Mosquitto 差分对比（验收：39 单测、e2e 17 项、diff 79 用例/4 条有校验器的已知差异、fuzz 60s 0 失败）
 - [x] P1b 数据结构：消息 slab + 引用计数、会话 slab、订阅 trie、retained trie、定时器堆、SecureMap、内存记账与各项上限（验收：52 单测、limits 7 项、e2e 17、diff 79/4、fuzz 10s；retained 补发统一为只受 max_outbox 约束）
 - [x] P1c QoS 1：入站正确按订阅 QoS 投递；出站 packet id/inflight/PUBACK/超时重传；retained/遗嘱 QoS 上限 1；QoS 2 入站断开（验收：61 单测、qos1 7 项、limits 7、e2e 17、diff 79/4、fuzz；重连重传随 P1d clean=0 会话）
-- [ ] P1d 会话：clean=0 进程内持久会话、重连重传（inflight 恢复）、离线 QoS 1 队列（上限+溢出策略）、顶替、会话过期策略、`session_present`
-- [ ] P1e 公平调度：每连接每轮预算、outbox 高水位暂停读、retained 分批补发
-- 出口：3.1.1 QoS 0/1 与 Mosquitto 差分一致；断网重连/重复 PUBACK/大量 retained/退订重订等场景全过
+- [x] P1d 会话：clean=0 进程内持久会话、重连重传（inflight 恢复）、离线 QoS 1 队列（上限+溢出策略）、顶替、会话过期策略、`session_present`（验收：75 单测、sessions 9 项、limits 7、qos1 7、e2e 17、diff 79/4、fuzz）
+- [ ] P1e QoS 2（原暂缓，现纳入，先于公平调度）：入站 PUBLISH→PUBREC（pid 去重）→PUBREL→PUBCOMP 后按 `min(发布, 授予)` 投递（时序对齐 Mosquitto）；重复 PUBLISH/PUBREL 幂等、未知/重复 PUBREL 回 PUBCOMP、非法 flags 断开；出站 PUBLISH→PUBREC→PUBREL→PUBCOMP 状态机、超时重传（PUBLISH DUP=1 / PUBREL）、重连恢复；与 QoS 1 共用窗口/pid/等待队列；SUBACK 原样授予 0/1/2；retained/遗嘱 QoS 2 不截断；clean=0 会话保留入站/出站 QoS 2 未完成状态；记账/上限覆盖 QoS 2 未确认逻辑字节；移除 diff allowlist 的 2 条 QoS2 项并新增 QoS2 差分用例
+- [ ] P1f 公平调度：每连接每轮预算、outbox 高水位暂停读、retained 分批补发
+- 出口：3.1.1 QoS 0/1/2 与 Mosquitto 差分一致（仅版本差异 2 条）；断网重连/重复 PUBACK/PUBREC/PUBREL/大量 retained/退订重订等场景全过
 
 ### P2 加固与验证（对应质量门禁 M4）
 
@@ -125,7 +127,7 @@ main.blood                   示例入口
 - **P4 认证 / ACL / TLS**：用户名密码（SCRAM-SHA-256 或 Argon2id 哈希存储）、ACL（拒绝重叠过滤器规则）、TLS 由代理终止
 - **P5 运维**：配置文件、结构化日志、`$SYS` 指标、优雅退出、部署产物
 - **P6 压测/长稳**：1k/10k 连接、24h 长稳、多线程 recv/send 评估
-- **更后**：QoS 2 双向、MQTT 5.0、WebSocket、桥接/集群、tio 应用层（thing/shadow/method/simple）
+- **更后**：MQTT 5.0、WebSocket、桥接/集群、tio 应用层（thing/shadow/method/simple）
 
 ## 验证方式
 
@@ -136,7 +138,7 @@ main.blood                   示例入口
 
 ## 提交规范
 
-- 每个阶段/里程碑在其门禁通过后立即做一次 git 提交（P1b、P1c、P1d、P1e、P2 各自一次），提交信息写清阶段和门禁结果（如 `P1b: data structures, limits, accounting (verify-p1b ok)`）
+- 每个阶段/里程碑在其门禁通过后立即做一次 git 提交（P1b、P1c、P1d、P1e QoS2、P1f、P2 各自一次），提交信息写清阶段和门禁结果（如 `P1b: data structures, limits, accounting (verify-p1b ok)`）
 - 子 Agent 实现期间不提交；验收方复核通过后提交，并推送到 `github` 与 `origin` 两个 remote
 - 提交前确认受保护测试资产与 `docs/spec/**` 未被实现方改动
 
@@ -146,4 +148,4 @@ main.blood                   示例入口
 - 所有权：slab + 下标先做小原型（消息 slab + 订阅 trie）验证 Blood 下可行再铺开
 - 仅 macOS arm64 实机验证过；Linux 在 P2 必须实测
 - 单线程吞吐上限未知：P2 只摸底，不够再评估多线程收/发（状态仍单线程）
-- 范围控制：QoS 2、MQTT 5、认证、ACL、持久化、TLS 都不在本轮
+- 范围控制：MQTT 5、认证、ACL、持久化、TLS 不在本轮；QoS 2 已纳入 P1e（避免暂缓产生的协议特例与差分 allowlist）
