@@ -147,6 +147,8 @@ pub struct Session {
     /// Connection handle while an active connection is attached; 0 when offline.
     pub handle: u64,
     pub client_id: str,
+    /// Authenticated owner username of this session ("" = anonymous or open mode).
+    pub owner: str,
     /// True for clean=0 sessions that survive disconnect.
     pub persistent: bool,
     /// True while a persistent session has no attached connection.
@@ -229,6 +231,8 @@ pub struct Broker {
     pub sessions: Vec<Session>,
     pub retained: Vec<Retained>,
     pub limits: Limits,
+    pub auth: AuthPolicy,
+    pub acl: AclPolicy,
     priv key: std.crypto.SipKey,
     priv by_handle: std.Map<u64, u64>,
     priv by_client: std.SecureMap<str, u64>,
@@ -304,6 +308,8 @@ pub fn Broker.new(limits: Limits, seed: [u8; 16]) -> Broker {
         sessions: Vec.new(),
         retained: Vec.new(),
         limits: copy_limits(limits),
+        auth: AuthPolicy.open(),
+        acl: AclPolicy.open(),
         key: key,
         by_handle: std.Map.new<u64, u64>(),
         by_client: std.SecureMap.with_key<str, u64>(key),
@@ -329,6 +335,12 @@ pub fn Broker.new(limits: Limits, seed: [u8; 16]) -> Broker {
     }
 }
 
+/// Installs the authentication and ACL policies loaded by the runtime.
+pub fn configure_policy(mut b: Broker, move auth: AuthPolicy, move acl: AclPolicy) {
+    let _old_auth = std.mem.replace(mut b.auth, move auth)
+    let _old_acl = std.mem.replace(mut b.acl, move acl)
+}
+
 /// Total logical bytes accounted to clients, subscriptions, retained state and queued output.
 pub fn stored_bytes(b: Broker) -> u64 {
     b.stored
@@ -338,6 +350,7 @@ priv fn empty_session() -> Session {
     Session {
         handle: 0,
         client_id: "",
+        owner: "",
         persistent: false,
         offline: false,
         offline_since: 0,
@@ -392,6 +405,7 @@ pub fn open(mut b: Broker, handle: u64, now: u64) -> bool {
     let session = Session {
         handle: handle,
         client_id: "",
+        owner: "",
         persistent: false,
         offline: false,
         offline_since: 0,
@@ -2108,6 +2122,9 @@ priv fn adopt_persistent_state(mut b: Broker, mut s: Session, mut old: Session, 
     let old_cid = std.mem.replace(mut old.client_id, "")
     let prev_cid = std.mem.replace(mut s.client_id, move old_cid)
     let _ = prev_cid
+    let old_owner = std.mem.replace(mut old.owner, "")
+    let prev_owner = std.mem.replace(mut s.owner, move old_owner)
+    let _ = prev_owner
     let old_filters = std.mem.replace(mut old.filters, Vec.new())
     let prev_filters = std.mem.replace(mut s.filters, move old_filters)
     let _ = prev_filters
@@ -2243,10 +2260,28 @@ priv fn process_inbox_budget(mut b: Broker, mut s: Session, slot: u64, now: u64,
 
 priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Packet, now: u64) {
     match move packet {
-        .Connect { client_id, clean, will, keepalive } => {
+        .Connect { client_id, clean, will, keepalive, username, password } => {
             if s.connected {
                 s.closing = true
                 return
+            }
+            let decision = authenticate(b.auth, move username, move password)
+            if !decision.allowed {
+                queue_connack(mut b, mut s, false, decision.code)
+                s.closing = true
+                return
+            }
+            let owner = decision.username
+            if b.acl.enabled {
+                let will_ok = match will {
+                    .Some(w) => acl_allows_publish(b.acl, owner, w.topic),
+                    .None => true,
+                }
+                if !will_ok {
+                    queue_connack(mut b, mut s, false, 5)
+                    s.closing = true
+                    return
+                }
             }
             let cid = client_id
             if cid.is_empty() {
@@ -2266,6 +2301,13 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
                 }
             }
             let eslot_opt: Option<u64> = find_client_slot(b, cid)
+            if eslot_opt is .Some(eslot) {
+                if b.sessions[eslot].persistent && b.sessions[eslot].owner != owner {
+                    queue_connack(mut b, mut s, false, 5)
+                    s.closing = true
+                    return
+                }
+            }
             if eslot_opt is .Some(eslot) {
                 if offline_expired(b, eslot, now) {
                     let _ = remove_session_at(mut b, eslot)
@@ -2299,6 +2341,7 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
             s.closing = false
             s.will = will
             s.keepalive = keepalive
+            s.owner = owner.clone()
             if resumed {
                 s.persistent = true
                 b.by_client.insert(s.client_id.clone(), slot)
@@ -2314,6 +2357,10 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
         },
         .Publish { topic, payload, qos, retain, pkid } => {
             if !s.connected {
+                s.closing = true
+                return
+            }
+            if b.acl.enabled && !acl_allows_publish(b.acl, s.owner, topic) {
                 s.closing = true
                 return
             }
@@ -2371,6 +2418,10 @@ priv fn handle_packet(mut b: Broker, mut s: Session, slot: u64, move packet: Pac
             let accepted: Vec<str> = []
             let accepted_qos: Vec<u8> = []
             for req in move filters {
+                if b.acl.enabled && !acl_allows_subscribe(b.acl, s.owner, req.filter) {
+                    codes.push(0x80)
+                    continue
+                }
                 let grant: u8 = req.qos
                 let existing = s.filters.contains(req.filter.clone())
                 if existing {
@@ -2590,7 +2641,7 @@ priv fn remove_filter_and_grant(mut s: Session, x: str) -> bool {
 
 // ---- P3 persistence: durable state export/import and framed records ----
 
-pub const STATE_VERSION: u8 = 1
+pub const STATE_VERSION: u8 = 2
 /// Frame magics written little-endian: "TIOJ" for journal records, "TIOS" for snapshots.
 pub const MAGIC_JOURNAL: u32 = 0x4A4F4954
 pub const MAGIC_SNAPSHOT: u32 = 0x534F4954
@@ -2620,6 +2671,7 @@ priv struct RestoredMsg {
 
 priv struct RestoredSession {
     client_id: str
+    owner: str
     offline: bool
     offline_since: u64
     next_pid: u16
@@ -2789,6 +2841,7 @@ pub fn export_state(b: Broker) -> std.bytes.Bytes {
         }
         let s = b.sessions[slot]
         wr_str(mut out, s.client_id)
+        wr_str(mut out, s.owner)
         out.push_byte(if s.offline { 1 } else { 0 })
         out.push_u64_le(if s.offline { s.offline_since } else { 0 })
         out.push_u16_le(s.next_pid)
@@ -2934,6 +2987,7 @@ priv fn restore_session(mut b: Broker, move rs: RestoredSession, now: u64) {
     let s = empty_session()
     let since = if rs.offline { rs.offline_since } else { now }
     s.client_id = rs.client_id
+    s.owner = rs.owner
     s.persistent = true
     s.offline = true
     s.connected = false
@@ -3034,6 +3088,7 @@ pub fn decode_state(limits: Limits, seed: [u8; 16], data: [u8], now: u64) -> Opt
     for _ in 0..scount {
         let .Some(client_id) = rd_str(mut r) else { return .None }
         if client_id.is_empty() { return .None }
+        let .Some(owner) = rd_str(mut r) else { return .None }
         let .Some(offline) = rd_bool(mut r) else { return .None }
         let .Some(offline_since) = rd_u64(mut r) else { return .None }
         let .Some(next_pid) = rd_u16(mut r) else { return .None }
@@ -3078,6 +3133,7 @@ pub fn decode_state(limits: Limits, seed: [u8; 16], data: [u8], now: u64) -> Opt
         }
         let rs = RestoredSession {
             client_id: client_id,
+            owner: owner,
             offline: offline,
             offline_since: offline_since,
             next_pid: next_pid,

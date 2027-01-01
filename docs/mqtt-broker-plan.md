@@ -135,7 +135,7 @@ main.blood                   示例入口
 - 验收项：`tests/persistence` 9 项（retained/订阅重启、inflight/离线/入站+出站 QoS2 kill -9 恢复、确认即杀零丢失、journal 尾垃圾+snapshot 损坏拒绝、跨重启过期、SIGTERM snapshot 压缩、撕裂尾截断后新写入持久、kill -9 风暴已确认零丢失、在线压缩 journal 有界）；回归 `scripts/verify-all.sh` 全绿
 - 限制（需在 README 写明）：fsync 逐条/组提交策略与吞吐代价；磁盘占用上限/压缩频率；崩溃只保证已确认零丢失，不保证未确认消息送达
 
-### P4 认证与 ACL（验收先行，实现中）
+### P4 认证与 ACL（完成）
 
 黑盒契约（验收脚本 `tests/auth/auth_acl_broker.py`，门禁 `scripts/verify-auth.sh`）：
 

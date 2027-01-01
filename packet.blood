@@ -20,7 +20,7 @@ pub struct SubReq {
 
 /// A control packet received from a client.
 pub enum Packet {
-    Connect { client_id: str, clean: bool, will: Option<Will>, keepalive: u16 }
+    Connect { client_id: str, clean: bool, will: Option<Will>, keepalive: u16, username: Option<str>, password: Option<Vec<u8>> }
     Publish { topic: str, payload: Vec<u8>, qos: u8, retain: bool, pkid: u16 }
     Subscribe { pkid: u16, filters: Vec<SubReq> }
     Unsubscribe { pkid: u16, filters: Vec<str> }
@@ -390,21 +390,25 @@ priv fn parse_connect(flags: u8, body: [u8]) -> Packet fails { ParseError } {
     } else {
         .None
     }
+    let username: Option<str> = .None
     if username_flag {
-        let (username, u1) = read_str(body, at)?
-        if has_nul(username) {
+        let (username_text, u1) = read_str(body, at)?
+        if has_nul(username_text) {
             fail ParseError.Malformed
         }
+        username = .Some(username_text)
         at = u1
     }
+    let password: Option<Vec<u8>> = .None
     if password_flag {
-        let (_, p1) = read_bin(body, at)?
+        let (password_bytes, p1) = read_bin(body, at)?
+        password = .Some(password_bytes)
         at = p1
     }
     if at != body.len() {
         fail ParseError.Malformed
     }
-    Packet.Connect { client_id: client_id, clean: clean, will: will, keepalive: keepalive }
+    Packet.Connect { client_id: client_id, clean: clean, will: will, keepalive: keepalive, username: username, password: password }
 }
 
 priv fn parse_publish(flags: u8, body: [u8]) -> Packet fails { ParseError } {

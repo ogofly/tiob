@@ -4,6 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 scripts/verify-p1f.sh
 scripts/verify-persistence.sh
+scripts/verify-auth.sh
 scripts/verify-conformance.sh
 scripts/mutant-check.sh
 scripts/verify-clients.sh

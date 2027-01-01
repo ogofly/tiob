@@ -1,0 +1,648 @@
+/// Pure authentication and ACL policy: file parsing, PBKDF2 password checks, filter cover.
+namespace tio
+
+/// Policy file parse/validation failure with a human-readable reason.
+pub struct PolicyError {
+    pub message: str
+}
+
+/// One user entry loaded from the users file.
+pub struct AuthUser {
+    pub name: str
+    pub iterations: u64
+    pub salt: Vec<u8>
+    pub hash: Vec<u8>
+}
+
+/// Authentication policy: disabled means open access, enabled requires valid credentials.
+pub struct AuthPolicy {
+    pub enabled: bool
+    pub allow_anonymous: bool
+    pub users: Vec<AuthUser>
+}
+
+/// One ACL rule; before a `user` line rules belong to the anonymous user `""`.
+pub struct AclRule {
+    pub user: str
+    pub access: u8
+    pub filter: str
+}
+
+/// Topic ACL policy; disabled means every topic action is allowed.
+pub struct AclPolicy {
+    pub enabled: bool
+    pub rules: Vec<AclRule>
+}
+
+pub const ACL_READ: u8 = 1
+pub const ACL_WRITE: u8 = 2
+pub const MAX_PBKDF2_ITERATIONS: u64 = 5000000
+
+/// Open (unconfigured) auth policy used when `TIO_USERS_FILE` is unset or empty.
+pub fn AuthPolicy.open() -> AuthPolicy {
+    AuthPolicy { enabled: false, allow_anonymous: true, users: Vec.new() }
+}
+
+/// Open (unconfigured) ACL policy used when `TIO_ACL_FILE` is unset or empty.
+pub fn AclPolicy.open() -> AclPolicy {
+    AclPolicy { enabled: false, rules: Vec.new() }
+}
+
+/// Result of checking CONNECT credentials; `code` is the CONNACK return code on denial.
+pub struct AuthDecision {
+    pub allowed: bool
+    pub username: str
+    pub code: u8
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10)
+    }
+    .None
+}
+
+priv fn decode_hex(s: str, bytes: u64) -> Option<Vec<u8>> {
+    if s.len() != bytes * 2 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let hi = hex_nibble(s.byte(i))
+        let lo = hex_nibble(s.byte(i + 1))
+        if hi is .None || lo is .None {
+            return .None
+        }
+        let .Some(h) = hi else { return .None }
+        let .Some(l) = lo else { return .None }
+        out.push((h << 4) | l)
+        i += 2
+    }
+    .Some(out)
+}
+
+priv fn decode_salt(s: str) -> Option<Vec<u8>> {
+    if s.is_empty() || (s.len() % 2) != 0 {
+        return .None
+    }
+    decode_hex(s, s.len() / 2)
+}
+
+priv fn parse_user_line(line: str, line_no: u64) -> AuthUser fails { PolicyError } {
+    let parts = line.split(":")
+    if parts.len() != 2 {
+        fail PolicyError { message: "users line ${line_no}: expected username:hash" }
+    }
+    let username = parts[0]
+    if username.is_empty() {
+        fail PolicyError { message: "users line ${line_no}: empty username" }
+    }
+    let rest = parts[1]
+    let segs = rest.split("$$")
+    if segs.len() != 5 || !segs[0].is_empty() || segs[1] != "pbkdf2-sha256" {
+        fail PolicyError { message: "users line ${line_no}: expected $$pbkdf2-sha256$$<iterations>$$<salt>$$<hash>" }
+    }
+    let it_text = segs[2]
+    if it_text.is_empty() {
+        fail PolicyError { message: "users line ${line_no}: missing iterations" }
+    }
+    for i in 0..it_text.len() {
+        let b = it_text.byte(i)
+        if b < '0' || b > '9' {
+            fail PolicyError { message: "users line ${line_no}: invalid iterations" }
+        }
+    }
+    let parsed = try {
+        std.num.parse_u64(it_text)?
+    } catch {
+        std.Malformed { .. } => fail PolicyError { message: "users line ${line_no}: invalid iterations" },
+        std.Overflow {} => fail PolicyError { message: "users line ${line_no}: iterations overflow" },
+    }
+    let iterations = parsed
+    if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS {
+        fail PolicyError { message: "users line ${line_no}: iterations out of range" }
+    }
+    let salt = match decode_salt(segs[3]) {
+        .Some(v) => v,
+        .None => fail PolicyError { message: "users line ${line_no}: invalid salt hex" },
+    }
+    let hash = match decode_hex(segs[4], 32) {
+        .Some(v) => v,
+        .None => fail PolicyError { message: "users line ${line_no}: hash must be 64 hex chars" },
+    }
+    AuthUser { name: username.clone(), iterations: iterations, salt: salt, hash: hash }
+}
+
+/// Parses a users file: `username:$pbkdf2-sha256$iter$salt_hex$hash_hex` lines.
+pub fn parse_users(text: str) -> Vec<AuthUser> fails { PolicyError } {
+    let users: Vec<AuthUser> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let user = parse_user_line(line, i + 1)?
+        for j in 0..users.len() {
+            if users[j].name == user.name {
+                fail PolicyError { message: "users line ${i + 1}: duplicate user ${user.name}" }
+            }
+        }
+        users.push(move user)
+    }
+    users
+}
+
+/// Constant-time PBKDF2-HMAC-SHA256 check of raw CONNECT password bytes against a user entry.
+pub fn verify_user_password(user: AuthUser, password: [u8]) -> bool {
+    // shortcut: PBKDF2-HMAC pads keys with zeros, so a trailing NUL is indistinguishable
+    // from the shorter password; reject trailing zeros since the users file stores no length.
+    if !password.is_empty() && password[password.len() - 1] == 0 {
+        return false
+    }
+    let computed_opt: Option<Vec<u8>> = try {
+        .Some(std.crypto.pbkdf2_hmac_sha256(password, user.salt.view_of(), user.iterations.to_u32(), 32)?)
+    } catch {
+        std.crypto.Pbkdf2Error.InvalidIterations => .None,
+        std.crypto.Pbkdf2Error.EmptyOutput => .None,
+        std.crypto.Pbkdf2Error.OutputTooLong => .None,
+    }
+    match computed_opt {
+        .Some(computed) => std.crypto.ct_eq(computed.view_of(), user.hash.view_of()),
+        .None => false,
+    }
+}
+
+/// Checks CONNECT credentials against `auth`. Disabled auth ignores credentials.
+pub fn authenticate(auth: AuthPolicy, move username: Option<str>, move password: Option<Vec<u8>>) -> AuthDecision {
+    if !auth.enabled {
+        return AuthDecision { allowed: true, username: "", code: 0 }
+    }
+    match username {
+        .Some(name) => {
+            match password {
+                .Some(pw) => {
+                    let ok = auth_check_user(auth, name, pw.view_of())
+                    if ok {
+                        AuthDecision { allowed: true, username: name, code: 0 }
+                    } else {
+                        AuthDecision { allowed: false, username: "", code: 4 }
+                    }
+                },
+                .None => AuthDecision { allowed: false, username: "", code: 4 },
+            }
+        },
+        .None => {
+            match password {
+                .Some(_) => AuthDecision { allowed: false, username: "", code: 4 },
+                .None => {
+                    if auth.allow_anonymous {
+                        AuthDecision { allowed: true, username: "", code: 0 }
+                    } else {
+                        AuthDecision { allowed: false, username: "", code: 5 }
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn auth_check_user(auth: AuthPolicy, name: str, password: [u8]) -> bool {
+    for i in 0..auth.users.len() {
+        if auth.users[i].name == name {
+            return verify_user_password(auth.users[i], password)
+        }
+    }
+    false
+}
+
+priv fn split_tokens(line: str) -> Vec<str> {
+    let spaced = line.replace("\t", " ")
+    let parts = spaced.split(" ")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        if !parts[i].is_empty() {
+            out.push(parts[i].clone())
+        }
+    }
+    out
+}
+
+/// Parses an ACL file: `user <name>` and `topic [read|write|readwrite] <filter>` lines.
+pub fn parse_acl(text: str) -> Vec<AclRule> fails { PolicyError } {
+    let rules: Vec<AclRule> = []
+    let owner = ""
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let toks = split_tokens(line)
+        let line_no = i + 1
+        if toks.is_empty() {
+            continue
+        }
+        if toks[0] == "user" {
+            if toks.len() != 2 || toks[1].is_empty() {
+                fail PolicyError { message: "acl line ${line_no}: expected user <name>" }
+            }
+            owner = toks[1].clone()
+        } else if toks[0] == "topic" {
+            let access: u8 = 0
+            let filter = ""
+            if toks.len() == 2 {
+                if toks[1] == "read" || toks[1] == "write" || toks[1] == "readwrite" {
+                    fail PolicyError { message: "acl line ${line_no}: missing topic filter" }
+                }
+                access = ACL_READ | ACL_WRITE
+                filter = toks[1].clone()
+            } else if toks.len() == 3 {
+                if toks[1] == "read" {
+                    access = ACL_READ
+                } else if toks[1] == "write" {
+                    access = ACL_WRITE
+                } else if toks[1] == "readwrite" {
+                    access = ACL_READ | ACL_WRITE
+                } else {
+                    fail PolicyError { message: "acl line ${line_no}: unknown action ${toks[1]}" }
+                }
+                filter = toks[2].clone()
+            } else {
+                fail PolicyError { message: "acl line ${line_no}: expected topic [read|write|readwrite] <filter>" }
+            }
+            if !valid_filter(filter) {
+                fail PolicyError { message: "acl line ${line_no}: invalid topic filter" }
+            }
+            rules.push(AclRule { user: owner.clone(), access: access, filter: filter })
+        } else {
+            fail PolicyError { message: "acl line ${line_no}: unknown directive ${toks[0]}" }
+        }
+    }
+    rules
+}
+
+/// Whether `user` may publish to `topic` under `acl`.
+pub fn acl_allows_publish(acl: AclPolicy, user: str, topic: str) -> bool {
+    if !acl.enabled {
+        return true
+    }
+    for i in 0..acl.rules.len() {
+        if acl.rules[i].user == user && (acl.rules[i].access & ACL_WRITE) != 0 && matches(acl.rules[i].filter, topic) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `user` may subscribe to `requested` under `acl` (full topic-filter coverage).
+pub fn acl_allows_subscribe(acl: AclPolicy, user: str, requested: str) -> bool {
+    if !acl.enabled {
+        return true
+    }
+    if !valid_filter(requested) {
+        return false
+    }
+    let allowed: Vec<str> = []
+    for i in 0..acl.rules.len() {
+        if acl.rules[i].user == user && (acl.rules[i].access & ACL_READ) != 0 {
+            allowed.push(acl.rules[i].filter.clone())
+        }
+    }
+    if allowed.is_empty() {
+        return false
+    }
+    filters_cover(requested, allowed.view_of())
+}
+
+priv struct FilterPat {
+    levels: Vec<str>
+    tail: bool
+}
+
+priv fn make_pat(filter: str) -> FilterPat {
+    let levels = filter.split("/")
+    let n = levels.len()
+    if n > 0 && levels[n - 1] == "#" {
+        let pre: Vec<str> = []
+        for i in 0..n - 1 {
+            pre.push(levels[i].clone())
+        }
+        return FilterPat { levels: pre, tail: true }
+    }
+    FilterPat { levels: levels, tail: false }
+}
+
+priv fn pat_step(pat: FilterPat, state: u64, level: str, first: bool) -> u64 {
+    let p = pat.levels.len()
+    let dead = p + 1
+    if state == dead {
+        return dead
+    }
+    if pat.tail {
+        if state == p {
+            if first && starts_dollar(level) {
+                return dead
+            }
+            return p
+        }
+    } else if state == p {
+        return dead
+    }
+    let pl = pat.levels[state]
+    if pl == "+" {
+        if first && starts_dollar(level) {
+            return dead
+        }
+        return state + 1
+    }
+    if pl == level {
+        return state + 1
+    }
+    dead
+}
+
+priv fn pat_accepts(pat: FilterPat, state: u64) -> bool {
+    state == pat.levels.len()
+}
+
+priv fn starts_dollar(s: str) -> bool {
+    !s.is_empty() && s.byte(0) == 36
+}
+
+priv fn push_unique(mut v: Vec<str>, s: str) {
+    for i in 0..v.len() {
+        if v[i] == s {
+            return
+        }
+    }
+    v.push(s.clone())
+}
+
+priv fn cover_key(states: [u64], flag: u64) -> str {
+    let key = ""
+    for i in 0..states.len() {
+        key = "${key}${states[i]},"
+    }
+    "${key}${flag}"
+}
+
+priv struct CoverNode {
+    states: Vec<u64>
+    flag: u64
+}
+
+/// True when every topic matched by `requested` matches at least one allowed filter.
+pub fn filters_cover(requested: str, allowed: [str]) -> bool {
+    let pats: Vec<FilterPat> = []
+    pats.push(make_pat(requested))
+    for i in 0..allowed.len() {
+        pats.push(make_pat(allowed[i]))
+    }
+    let cands: Vec<str> = []
+    for i in 0..pats.len() {
+        for j in 0..pats[i].levels.len() {
+            let lv = pats[i].levels[j]
+            if lv != "+" && lv != "#" {
+                push_unique(mut cands, lv)
+            }
+        }
+    }
+    push_unique(mut cands, "")
+    let fresh = "x"
+    loop {
+        let present = false
+        for i in 0..cands.len() {
+            if cands[i] == fresh {
+                present = true
+            }
+        }
+        if !present {
+            break
+        }
+        fresh = "${fresh}x"
+    }
+    cands.push(fresh)
+
+    let start: Vec<u64> = []
+    for _ in 0..pats.len() {
+        start.push(0)
+    }
+    let seen = std.Set.new<str>()
+    let start_key = cover_key(start.view_of(), 0)
+    seen.insert(start_key)
+    let stack: Vec<CoverNode> = []
+    stack.push(CoverNode { states: start, flag: 0 })
+    while !stack.is_empty() {
+        let popped = stack.try_pop()
+        let .Some(node) = popped else { break }
+        let states = node.states
+        let flag = node.flag
+        // flag 0 = before first level, 1 = a single empty level (invalid topic), 2 = valid topic
+        if flag == 2 && pat_accepts(pats[0], states[0]) {
+            let any_allowed = false
+            for i in 1..pats.len() {
+                if pat_accepts(pats[i], states[i]) {
+                    any_allowed = true
+                }
+            }
+            if !any_allowed {
+                return false
+            }
+        }
+        let first = flag == 0
+        for ci in 0..cands.len() {
+            let lvl = cands[ci]
+            let next_states: Vec<u64> = []
+            for pi in 0..pats.len() {
+                next_states.push(pat_step(pats[pi], states[pi], lvl, first))
+            }
+            let next_flag = if first {
+                if lvl.is_empty() { 1 } else { 2 }
+            } else {
+                2
+            }
+            let key = cover_key(next_states.view_of(), next_flag)
+            if !seen.contains(key) {
+                seen.insert(key)
+                stack.push(CoverNode { states: next_states, flag: next_flag })
+            }
+        }
+    }
+    true
+}
+
+test "users file parsing accepts valid entries and skips comments" {
+    let z = std.text.repeat("00", 32)
+    let text = "# comment\n\n  alice:$$pbkdf2-sha256$$2000$$0011$$${z}\r\nbob:$$pbkdf2-sha256$$1$$aabb$$${z}\n"
+    let users = parse_users(text)?
+    assert users.len() == 2
+    assert users[0].name == "alice" && users[0].iterations == 2000
+    assert users[0].salt.len() == 2 && users[0].salt[0] == 0 && users[0].salt[1] == 0x11
+    assert users[0].hash.len() == 32
+    assert users[1].name == "bob" && users[1].iterations == 1
+}
+
+test "users file parsing rejects malformed entries" {
+    let z = std.text.repeat("00", 32)
+    let bad: Vec<str> = [
+        "alice:$$md5$$1$$00$$${z}",
+        "alice:$$pbkdf2-sha256$$abc$$0011$$${z}",
+        "alice:$$pbkdf2-sha256$$0$$0011$$${z}",
+        "alice:$$pbkdf2-sha256$$5000001$$0011$$${z}",
+        "alice:$$pbkdf2-sha256$$2000$$0011$$0011",
+        "alice:$$pbkdf2-sha256$$2000$$zz$$${z}",
+        "alice:$$pbkdf2-sha256$$2000$$0$$${z}",
+        "alice $$pbkdf2-sha256$$2000$$0011$$${z}",
+        ":$$pbkdf2-sha256$$2000$$0011$$${z}",
+        "alice:$$pbkdf2-sha256$$2000$$0011$$${z}$$extra",
+    ]
+    for i in 0..bad.len() {
+        let ok = try { let _u = parse_users(bad[i])?; true } catch { PolicyError { .. } => false }
+        assert !ok
+    }
+    let h1 = std.text.repeat("11", 32)
+    let dup = "alice:$$pbkdf2-sha256$$2000$$0011$$${z}\nalice:$$pbkdf2-sha256$$2000$$0011$$${h1}\n"
+    let dup_ok = try { let _u = parse_users(dup)?; true } catch { PolicyError { .. } => false }
+    assert !dup_ok
+}
+
+test "PBKDF2 password check is byte-exact and case-sensitive" {
+    let salt_hex = "00112233445566778899aabbccddeeff"
+    let salt = try { std.enc.hex_decode_vec(salt_hex)? } catch { std.Malformed { .. } => Vec.new() }
+    let dk = try { std.crypto.pbkdf2_hmac_sha256(b"alice-secret", salt.view_of(), 2000, 32)? } catch {
+        std.crypto.Pbkdf2Error.InvalidIterations => Vec.new(),
+        std.crypto.Pbkdf2Error.EmptyOutput => Vec.new(),
+        std.crypto.Pbkdf2Error.OutputTooLong => Vec.new(),
+    }
+    assert salt.len() == 16 && dk.len() == 32
+    let user = AuthUser { name: "alice", iterations: 2000, salt: salt, hash: dk }
+    assert verify_user_password(user, b"alice-secret")
+    assert !verify_user_password(user, b"alice-secret\x00")
+    assert !verify_user_password(user, b"ALICE-SECRET")
+    assert !verify_user_password(user, b"wrong")
+    // An internal NUL is part of the raw password bytes and still distinguishes.
+    let inner = try { std.crypto.pbkdf2_hmac_sha256(b"alice\x00secret", user.salt.view_of(), 2000, 32)? } catch {
+        std.crypto.Pbkdf2Error.InvalidIterations => Vec.new(),
+        std.crypto.Pbkdf2Error.EmptyOutput => Vec.new(),
+        std.crypto.Pbkdf2Error.OutputTooLong => Vec.new(),
+    }
+    let user2 = AuthUser { name: "bin", iterations: 2000, salt: user.salt, hash: inner }
+    assert verify_user_password(user2, b"alice\x00secret")
+    assert !verify_user_password(user2, b"alice")
+}
+
+test "ACL parsing defaults, comments and validation" {
+    let text = "# anon\ntopic read public/#\ntopic public/also\n\nuser alice\ntopic readwrite sensors/#\ntopic write cmd/alice/#\n"
+    let rules = parse_acl(text)?
+    assert rules.len() == 4
+    assert rules[0].user.is_empty() && rules[0].access == ACL_READ && rules[0].filter == "public/#"
+    assert rules[1].user.is_empty() && rules[1].access == (ACL_READ | ACL_WRITE)
+    assert rules[2].user == "alice" && rules[2].access == (ACL_READ | ACL_WRITE)
+    assert rules[3].user == "alice" && rules[3].access == ACL_WRITE
+    let bad: Vec<str> = [
+        "user alice\nallow read sensors/#\n",
+        "user alice\ntopic bogus sensors/#\n",
+        "user alice\ntopic read\n",
+        "user alice\ntopic read a/#/b\n",
+        "user alice\ntopic read a/b+\n",
+        "user \ntopic read a/#\n",
+        "user alice\ntopic read a/# extra\n",
+    ]
+    for i in 0..bad.len() {
+        let ok = try { let _r = parse_acl(bad[i])?; true } catch { PolicyError { .. } => false }
+        assert !ok
+    }
+}
+
+priv fn acl_of(move rules: Vec<AclRule>) -> AclPolicy {
+    AclPolicy { enabled: true, rules: move rules }
+}
+
+test "ACL subscribe cover matrix follows MQTT filter semantics" {
+    let rules = parse_acl(
+        "topic read public/#\nuser alice\ntopic read sensors/#\ntopic read cmd/alice/#\ntopic read share/#\nuser bob\ntopic read bob/+\ntopic read share/#\n"
+    )?
+    let acl = acl_of(move rules)
+    let alice_ok = ["sensors/#", "sensors/+", "sensors/room/temp", "sensors/+/temp",
+        "sensors/room/#", "sensors/+/+", "sensors", "share/#", "share/+", "share/x",
+        "share/a/b", "cmd/alice/#", "cmd/alice/x"]
+    for i in 0..alice_ok.len() {
+        assert acl_allows_subscribe(acl, "alice", alice_ok[i])
+    }
+    let alice_no = ["#", "+/x", "cmd/bob/x", "bob/#", "public/#", "sensors/+/#/x"]
+    for i in 0..alice_no.len() {
+        assert !acl_allows_subscribe(acl, "alice", alice_no[i])
+    }
+    let bob_ok = ["bob/+", "bob/temp", "share/+", "share/#", "share/a/b"]
+    for i in 0..bob_ok.len() {
+        assert acl_allows_subscribe(acl, "bob", bob_ok[i])
+    }
+    assert !acl_allows_subscribe(acl, "bob", "bob/#")
+    assert !acl_allows_subscribe(acl, "bob", "bob/a/b")
+    assert !acl_allows_subscribe(acl, "bob", "bob/+/+")
+    assert !acl_allows_subscribe(acl, "bob", "alice/x")
+    assert !acl_allows_subscribe(acl, "bob", "+/+")
+    assert !acl_allows_subscribe(acl, "bob", "+")
+    assert !acl_allows_subscribe(acl, "bob", "public/x")
+    // Anonymous only has public/#; user without rules gets nothing (no fallback to anonymous).
+    assert acl_allows_subscribe(acl, "", "public/#")
+    assert !acl_allows_subscribe(acl, "", "sensors/#")
+    assert !acl_allows_subscribe(acl, "nobody", "public/#")
+}
+
+test "ACL publish and dollar filter rules" {
+    let rules = parse_acl(
+        "topic read public/#\ntopic write public/#\nuser alice\ntopic readwrite sensors/#\ntopic read cmd/alice/#\ntopic write cmd/alice/#\ntopic readwrite share/#\nuser bob\ntopic read bob/#\ntopic write bob/#\ntopic read share/#\n"
+    )?
+    let acl = acl_of(move rules)
+    assert acl_allows_publish(acl, "alice", "sensors/room/temp")
+    assert acl_allows_publish(acl, "alice", "cmd/alice/will")
+    assert acl_allows_publish(acl, "alice", "share/x")
+    assert !acl_allows_publish(acl, "alice", "bob/evil")
+    assert !acl_allows_publish(acl, "alice", "cmd/bob/x")
+    assert acl_allows_publish(acl, "bob", "bob/only")
+    assert !acl_allows_publish(acl, "bob", "sensors/t")
+    assert !acl_allows_publish(acl, "bob", "share/rt")
+    assert acl_allows_publish(acl, "", "public/hello")
+    assert !acl_allows_publish(acl, "", "share/evil")
+    assert !acl_allows_publish(acl, "nobody", "public/hello")
+    // A wildcard at the first level never matches $-prefixed topics.
+    let dollar_rules = parse_acl("user u\ntopic readwrite #\nuser v\ntopic readwrite $$SYS/#\n")?
+    let dollar = acl_of(move dollar_rules)
+    assert acl_allows_publish(dollar, "u", "a/b")
+    assert !acl_allows_publish(dollar, "u", "$$SYS/broker")
+    assert acl_allows_publish(dollar, "v", "$$SYS/broker")
+    assert !acl_allows_subscribe(dollar, "u", "$$SYS/#")
+    assert acl_allows_subscribe(dollar, "v", "$$SYS/broker/uptime")
+}
+
+test "filter coverage handles literal, plus, hash and unions" {
+    assert filters_cover("sensors/#", ["sensors/#"])
+    assert filters_cover("sensors", ["sensors/#"])
+    assert filters_cover("sensors/room/temp", ["sensors/#"])
+    assert filters_cover("bob/temp", ["bob/+"])
+    assert !filters_cover("bob/#", ["bob/+"])
+    assert !filters_cover("bob/a/b", ["bob/+"])
+    assert filters_cover("share/#", ["share/#"])
+    assert !filters_cover("#", ["share/#"])
+    assert filters_cover("cmd/alice/x", ["cmd/alice/#"])
+    assert !filters_cover("cmd/bob/x", ["cmd/alice/#"])
+    assert filters_cover("a/temp", ["+/temp"])
+    assert filters_cover("+/temp", ["+/temp"])
+    assert !filters_cover("#", ["+/temp"])
+    assert !filters_cover("+/+", ["+/temp"])
+    // Union of filters can cover a pattern neither covers alone.
+    let union: Vec<str> = ["a", "a/+/#"]
+    assert filters_cover("a/#", union.view_of())
+    let union2: Vec<str> = ["a/b", "a/c"]
+    assert !filters_cover("a/+", union2.view_of())
+    assert !filters_cover("a/#", union2.view_of())
+}

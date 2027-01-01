@@ -4,8 +4,9 @@
 
 | 层 | 脚本 / 目录 | 结果 |
 |---|---|---|
-| 核心纯性 + 单测 + lint | `scripts/verify-core.sh`、`scripts/check-core.sh` | 104 个单测全过（P3 新增 3 个状态/帧单测），lint 0，核心无 `needs`/IO/时钟/随机 |
+| 核心纯性 + 单测 + lint | `scripts/verify-core.sh`、`scripts/check-core.sh` | 111 个单测全过（P3 +3 状态/帧，P4 +7 认证/ACL 解析与覆盖矩阵），lint 0，核心无 `needs`/IO/时钟/随机 |
 | P3 持久化与崩溃恢复 | `scripts/verify-persistence.sh`、`tests/persistence/persistence_broker.py` | 9 项全过：重启恢复 retained/订阅；inflight/离线队列/入站+出站 QoS2 kill -9 恢复；PUBACK 后立即 kill -9 零丢失；journal 尾垃圾截断+损坏 snapshot 启动失败；跨重启过期；SIGTERM snapshot+清 journal+退出 0；撕裂尾截断后新记录持久；4 轮 kill -9 风暴已确认零丢失；在线 1 MiB 压缩后 kill -9 数据完整 |
+| P4 认证与 ACL | `scripts/verify-auth.sh`、`tests/auth/auth_acl_broker.py` | 8 项全过：PBKDF2-SHA256 哈希认证（含非 UTF-8/内嵌 NUL 二进制密码）、缺失/错误凭据 CONNACK 4/5 后关闭、失败认证不扰动现有连接与会话、匿名开关/非法 env/开放默认、ACL 订阅覆盖矩阵（`sensors/#` 覆盖字面 `sensors`、`bob/+` 不覆盖 `bob/#` 等）+ 混合 SUBACK、publish 拒绝关闭且不投递不改 retained + 用户隔离、遗嘱 ACL 拒绝 0x05 / 允许触发、非法 users/ACL 文件启动失败、clean=0 会话归属跨持久化重启 + 拒绝劫持不扰动在线原主 |
 | 实时 e2e | `scripts/e2e.sh` | 17 项（mosquitto 客户端 + 原始 socket：keepalive、超限包、分片、畸形、QoS2 握手） |
 | Mosquitto 差分 | `tests/diff/diff_broker.py` | 88 用例，0 非预期差异；allowlist 仅 2 条协议版本差异（MQTT5 / MQTT 3.1） |
 | 黑盒验收（阶段门禁） | `tests/{limits,qos1,qos2,sessions,fairness}/*.py` | 7 + 7 + 8 + 9 + 3 项全过 |
@@ -14,16 +15,16 @@
 | 净室一致性套件 | `tests/conformance/run.py`、`scripts/verify-conformance.sh` | 107 测试全过（约 21s），覆盖 120 条款；失败输出条款号 + 收发 hex + 重跑命令；JSON 报告 |
 | Mosquitto 校准 | `run.py --mosquitto`（`deviations.json`） | 105 过 / 2 skip（Mosquitto 差异：未知协议级别回 MQTT5 CONNACK；顶替时不发旧遗嘱，tio 按 3.1.1 规范发布） |
 | 植入故障抽查 | `scripts/mutant-check.sh` | 8/8 变异体被对应测试杀死（CONNECT 保留位、空 client id+clean=0、非法过滤器、QoS1 重连重传、QoS2 重复投递、retained 清除、`$` 规则、协议版本 CONNACK 码） |
-| 外部基线 | `tests/upstream/run_paho_testing.py` | Eclipse paho.mqtt.testing `client_test.py`（3.1.1，commit `fdab9d2b`）10 项：9 过，1 项预期失败 `test_subscribe_failure`（需要 ACL 拒绝订阅，未实现；无 ACL 配置的 Mosquitto 同样失败） |
+| 外部基线 | `tests/upstream/run_paho_testing.py` | Eclipse paho.mqtt.testing `client_test.py`（3.1.1，commit `fdab9d2b`）10 项：9 过，1 项预期失败 `test_subscribe_failure`（paho 原版期望 broker 对 `test/nosubscribe` 拒绝订阅；verify-upstream 默认以无 ACL 模式运行，ACL 能力已在 P4 实现，无 ACL 配置的 Mosquitto 同样失败） |
 | 异构客户端 | `tests/clients/hetero_clients.py` | mosquitto CLI、MQTTX CLI（`-V 3.1.1`）、paho-mqtt 2.2.0（uv venv）：QoS 1/2、retained 全过 |
 | 混沌（Toxiproxy 2.13） | `tests/chaos/chaos_broker.py` | 4 项全过：1 字节切片 + 延迟 raw QoS2 握手；1 字节上行切片跑完整 e2e 17 项；4KB/s 限速慢消费者不拖慢快订阅者且停滞消费者被 outbox 上限截断关闭（收 478/3000 后 EOF、RSS 有界）；QoS1 PUBACK 前 `reset_peer` 后重连 `session_present=1` 并 `DUP=1` 同 pid 重传 |
 | 资源泄漏门禁 | `tests/leak/leak_check.py` | 3 轮 × 150 客户端 + 探测连接：FD 回到基线（8）、RSS 稳定（1840 KB）、broker 健康 |
-| Linux 实机（Docker） | `tests/linux/verify-linux-docker.sh` | Ubuntu 24.04 aarch64 容器（Blood 0.0.30 自动下载）：`blood check`、101 单测、`blood build`、e2e 17 项全过 |
+| Linux 实机（Docker） | `tests/linux/verify-linux-docker.sh` | Ubuntu 24.04 aarch64 容器（Blood 0.0.30 自动下载）：`blood check`、111 单测（含 P3 持久化/帧、P4 认证/ACL）、`blood build`、e2e 17 项全过（P4 复验） |
 | 性能摸底 | `tests/bench/smoke_bench.py`，见 `docs/perf-baseline.md` | ~6.4k conn/s（顺序）、~6.6k conn/s（100 并发）、~88k msg/s QoS1（100B，窗口20）、RSS ~2.1MB |
 
 ## 与“完整生产化”的差距（仍在后置范围）
 
-- 无持久化（journal/快照，重启丢失 retained/会话/离线队列）、无认证/ACL/TLS（TLS 方案为前置代理）、无配置热加载、无 `$SYS`/Prometheus 指标、无集群/桥接、无 WebSocket、仅 MQTT 3.1.1（不支持 MQTT 5.0/3.1）。
-- paho.mqtt.testing 的 `test_subscribe_failure` 预期失败（无 ACL）。
+- 认证/ACL 已实现（P4）；无 TLS（前置代理）、无运行时配置热加载、无 `$SYS`/Prometheus 指标、无集群/桥接、无 WebSocket、仅 MQTT 3.1.1（不支持 MQTT 5.0/3.1）。
+- paho.mqtt.testing 的 `test_subscribe_failure` 预期失败（测试用固定 ACL 文件未配置/只跑默认模式；P4 ACL 功能本身已具备，可在测试里挂 ACL 文件，但当前 verify-upstream 仍按无 ACL 运行）。
 - 未做 24h 长稳、1k/10k 连接压测与有代表性的跨公网性能对比。
 - retained 待补发快照按匹配过滤器份数占用引用且不额外计入 `stored_bytes`（重叠大量过滤器 + 大量 retained 时内存放大）。

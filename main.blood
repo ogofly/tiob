@@ -76,6 +76,55 @@ pub fn limits_from_env() -> Limits needs { std.sys.Env } fails { BadEnv } {
     }
 }
 
+
+priv const MAX_POLICY_FILE: u64 = 1048576
+
+priv fn read_policy_file(path: str, what: str) -> str needs { std.sys.Fs } fails { PolicyError } {
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path, MAX_POLICY_FILE)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = bytes_opt else {
+        fail PolicyError { message: "cannot read ${what} ${path}" }
+    }
+    let text_opt: Option<str> = try { .Some(bytes.to_str()?) } catch { std.Malformed { .. } => .None }
+    let .Some(text) = text_opt else {
+        fail PolicyError { message: "invalid UTF-8 in ${what} ${path}" }
+    }
+    text
+}
+
+/// Loads users/ACL policy from `TIO_USERS_FILE`, `TIO_ACL_FILE` and `TIO_ALLOW_ANONYMOUS`.
+pub fn policy_from_env() -> (AuthPolicy, AclPolicy) needs { std.sys.Env, std.sys.Fs } fails { PolicyError } {
+    let users_file = std.sys.Env.var("TIO_USERS_FILE") ?? ""
+    let acl_file = std.sys.Env.var("TIO_ACL_FILE") ?? ""
+    let auth_enabled = !users_file.is_empty()
+    let users: Vec<AuthUser> = []
+    let allow_anonymous = false
+    if auth_enabled {
+        let text = read_policy_file(users_file, "users file")?
+        users = parse_users(text)?
+        let anon = std.sys.Env.var("TIO_ALLOW_ANONYMOUS") ?? ""
+        if anon.is_empty() || anon == "0" {
+            allow_anonymous = false
+        } else if anon == "1" {
+            allow_anonymous = true
+        } else {
+            fail PolicyError { message: "invalid TIO_ALLOW_ANONYMOUS: ${anon}" }
+        }
+    }
+    let auth = AuthPolicy { enabled: auth_enabled, allow_anonymous: allow_anonymous, users: users }
+    let acl_enabled = !acl_file.is_empty()
+    let rules: Vec<AclRule> = []
+    if acl_enabled {
+        let acl_text = read_policy_file(acl_file, "acl file")?
+        rules = parse_acl(acl_text)?
+    }
+    let acl = AclPolicy { enabled: acl_enabled, rules: rules }
+    (auth, acl)
+}
+
 /// Serves MQTT on 127.0.0.1:$PORT; with `TIO_DATA_DIR` non-empty enables durable persistence.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals } {
     let p = port()
@@ -91,8 +140,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
                 return 1
             },
         }
+        let policy_opt: Option<(AuthPolicy, AclPolicy)> = try {
+            .Some(policy_from_env()?)
+        } catch {
+            PolicyError { message } => {
+                std.sys.Stdio.eprintln("tio: ${message}")
+                .None
+            },
+        }
+        let .Some(policies) = policy_opt else {
+            return 1
+        }
+        let (auth, acl) = policies
         let data_dir = std.sys.Env.var("TIO_DATA_DIR") ?? ""
         std.sys.Stdio.eprintln("tio: mqtt listening on 127.0.0.1:${p}")
-        serve(p.to_u16(), limits, data_dir)
+        serve(p.to_u16(), limits, data_dir, move auth, move acl)
     }
 }

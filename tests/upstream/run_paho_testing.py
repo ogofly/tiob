@@ -27,7 +27,7 @@ REPO_URL = "https://github.com/eclipse-paho/paho.mqtt.testing.git"
 PINNED_COMMIT = "fdab9d2b1ce125385135e5d9f282a0ad315268cc"
 EXPECTED_FAILURES = {
     "test_subscribe_failure":
-        "requires broker-side subscription denial (ACL), not implemented in tio or Mosquitto without ACL config",
+        "requires broker-side subscription denial; verify-upstream runs tio and Mosquitto without an ACL config (ACL support exists since P4)",
 }
 
 
