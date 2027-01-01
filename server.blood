@@ -59,6 +59,11 @@ pub fn closing_expired(since: u64, now: u64, timeout_ms: u64) -> bool {
     since != 0 && now >= since && now - since >= timeout_ms
 }
 
+/// Earliest non-sentinel deadline of two (NO_DEADLINE means none).
+pub fn min_deadline(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
 /// Poll timeout in ns: 0 when work is pending, otherwise the earliest of the kernel deadline,
 /// the closing deadline and the signal-check cap.
 pub fn wait_timeout_ns(work: bool, now: u64, deadline: u64, closing_dl: u64, cap_ns: u64) -> u64 {
@@ -97,6 +102,8 @@ struct Sock {
     read_used: u64
     /// First time the runtime saw this connection closing (ms); 0 = not yet observed.
     closing_since: u64
+    /// Deadline (ms) for completing CONNECT; NO_DEADLINE once connected.
+    connect_deadline: u64
     /// Currently registered poll interest bitmask (INTEREST_READ / INTEREST_WRITE).
     interest: u8
     /// True while the handle sits in `Server.dirty_q`.
@@ -112,6 +119,8 @@ struct HttpConn {
     out_buf: std.bytes.Bytes
     out_sent: u64
     writing: bool
+    /// Last read/write activity (ms) for the metrics HTTP idle timeout.
+    last_ms: u64
 }
 
 struct Server {
@@ -123,6 +132,12 @@ struct Server {
     dirty_q: Vec<u64>
     /// Handles currently observed closing, for timeout tracking without a full scan.
     closing: Vec<u64>
+    /// Accepted handles awaiting CONNECT (connect timeout tracking).
+    pending_connect: Vec<u64>
+    /// Handshake timeout for pre-CONNECT connections (ms).
+    connect_timeout_ms: u64
+    /// Idle/activity timeout for metrics HTTP connections (ms).
+    metrics_timeout_ms: u64
     /// Reusable receive buffer.
     rx: std.bytes.Bytes
     round: u64
@@ -171,6 +186,9 @@ priv fn new_server(move broker: Broker) -> Server {
         index: std.Map.new<u64, u64>(),
         dirty_q: Vec.new(),
         closing: Vec.new(),
+        pending_connect: Vec.new(),
+        connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+        metrics_timeout_ms: DEFAULT_METRICS_TIMEOUT_MS,
         rx: std.bytes.Bytes.with_capacity(READ_CHUNK),
         round: 0,
         metrics_fd: .None,
@@ -353,9 +371,11 @@ priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd,
                 read_round: round,
                 read_used: 0,
                 closing_since: 0,
+                connect_deadline: closing_deadline_after(NO_DEADLINE, now, s.connect_timeout_ms),
                 interest: INTEREST_READ,
                 dirty: false,
             })
+            s.pending_connect.push(handle)
         } else {
             std.sys.Net.close_quiet(move client)
         }
@@ -568,10 +588,58 @@ priv fn expire_closing(mut s: Server, mut poll: std.sys.Poller, now: u64, timeou
     removed
 }
 
+/// Earliest CONNECT deadline among accepted pre-CONNECT handles; drops connected/stale ones.
+priv fn server_connect_deadline(mut s: Server) -> u64 {
+    let keep: Vec<u64> = []
+    let best: u64 = NO_DEADLINE
+    for i in 0..s.pending_connect.len() {
+        let h = s.pending_connect[i]
+        let idx = sock_index(s, h)
+        if idx is .None {
+            continue
+        }
+        let .Some(j) = idx else { continue }
+        if is_connected(s.broker, h) {
+            s.socks[j].connect_deadline = NO_DEADLINE
+            continue
+        }
+        keep.push(h)
+        best = min_deadline(best, s.socks[j].connect_deadline)
+    }
+    s.pending_connect = keep
+    best
+}
+
+/// Closes pre-CONNECT sockets whose connect deadline passed; drops connected handles.
+priv fn expire_connect(mut s: Server, mut poll: std.sys.Poller, now: u64) -> u64 needs { std.sys.Poll, std.sys.Net } {
+    let removed: u64 = 0
+    let old = std.mem.replace(mut s.pending_connect, Vec.new())
+    for i in 0..old.len() {
+        let h = old[i]
+        let idx = sock_index(s, h)
+        if idx is .None {
+            continue
+        }
+        let .Some(j) = idx else { continue }
+        if is_connected(s.broker, h) {
+            s.socks[j].connect_deadline = NO_DEADLINE
+            continue
+        }
+        if now >= s.socks[j].connect_deadline {
+            let _ = close_handle(mut s, mut poll, h, now)
+            removed += 1
+        } else {
+            s.pending_connect.push(h)
+        }
+    }
+    removed
+}
+
 /// Sweeps until no dirty handles or expired closings remain (closes may fan out wills).
 priv fn sweep_round(mut s: Server, mut poll: std.sys.Poller, now: u64, closing_timeout_ms: u64) needs { std.sys.Poll, std.sys.Net } {
     drain_kernel_dirty(mut s)
     loop {
+        let _ = expire_connect(mut s, mut poll, now)
         let _ = expire_closing(mut s, mut poll, now, closing_timeout_ms)
         drain_kernel_dirty(mut s)
         let _ = sweep_dirty_pass(mut s, mut poll, now, closing_timeout_ms)
@@ -660,13 +728,18 @@ priv fn take_http(mut s: Server, token: u64) -> Option<HttpConn> {
     removed
 }
 
-priv fn flush_http(mut hc: HttpConn) -> bool needs { std.sys.Net } {
+priv fn flush_http(mut hc: HttpConn, now: u64) -> bool needs { std.sys.Net } {
     loop {
         if hc.out_sent >= hc.out_buf.len() {
             return true
         }
         match write_some(hc.fd, hc.out_buf, hc.out_sent) {
-            .Moved(n) => if n == 0 { return true } else { hc.out_sent += n },
+            .Moved(n) => if n == 0 {
+                return true
+            } else {
+                hc.out_sent += n
+                hc.last_ms = now
+            },
             .Blocked => return false,
             _ => return true,
         }
@@ -716,7 +789,7 @@ priv fn build_http_response(ok: bool, body: str) -> std.bytes.Bytes {
     out
 }
 
-priv fn accept_all_http(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+priv fn accept_all_http(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net } {
     loop {
         let next: Option<std.os.Fd> = match s.metrics_fd {
             .Some(mfd) => try {
@@ -745,6 +818,7 @@ priv fn accept_all_http(mut s: Server, mut poll: std.sys.Poller) needs { std.sys
                 out_buf: std.bytes.Bytes.new(),
                 out_sent: 0,
                 writing: false,
+                last_ms: now,
             })
         } else {
             std.sys.Net.close_quiet(move client)
@@ -760,7 +834,7 @@ priv fn on_http_event(mut s: Server, mut poll: std.sys.Poller, token: u64, dead:
         return
     }
     if hc.writing {
-        if flush_http(mut hc) {
+        if flush_http(mut hc, now) {
             close_http_conn(mut poll, move hc)
         } else {
             s.http_conns.push(move hc)
@@ -771,6 +845,7 @@ priv fn on_http_event(mut s: Server, mut poll: std.sys.Poller, token: u64, dead:
     if room > 0 {
         match read_some(hc.fd, mut hc.in_buf, room) {
             .Moved(_n) => {
+                hc.last_ms = now
                 if !has_header_end(hc.in_buf.view_of()) && hc.in_buf.len() < HTTP_MAX_REQUEST {
                     s.http_conns.push(move hc)
                     return
@@ -794,13 +869,38 @@ priv fn on_http_event(mut s: Server, mut poll: std.sys.Poller, token: u64, dead:
     let _ = old_out
     hc.out_sent = 0
     hc.writing = true
-    if flush_http(mut hc) {
+    if flush_http(mut hc, now) {
         close_http_conn(mut poll, move hc)
     } else if watch_token(mut poll, hc.raw, hc.token, std.sys.Interest.of(.Writable)) {
         s.http_conns.push(move hc)
     } else {
         close_http_conn(mut poll, move hc)
     }
+}
+
+/// Earliest metrics HTTP idle deadline; NO_DEADLINE when no HTTP connection is open.
+priv fn server_http_deadline(s: Server) -> u64 {
+    let best: u64 = NO_DEADLINE
+    for i in 0..s.http_conns.len() {
+        best = closing_deadline_after(best, s.http_conns[i].last_ms, s.metrics_timeout_ms)
+    }
+    best
+}
+
+/// Closes metrics HTTP connections idle for at least `metrics_timeout_ms`.
+priv fn expire_http(mut s: Server, mut poll: std.sys.Poller, now: u64) -> u64 needs { std.sys.Poll, std.sys.Net } {
+    let timeout_ms = s.metrics_timeout_ms
+    let old = std.mem.replace(mut s.http_conns, Vec.new())
+    let removed: u64 = 0
+    for hc in move old {
+        if closing_expired(hc.last_ms, now, timeout_ms) {
+            close_http_conn(mut poll, move hc)
+            removed += 1
+        } else {
+            s.http_conns.push(move hc)
+        }
+    }
+    removed
 }
 
 priv fn register_metrics_listener(mut s: Server, mut poll: std.sys.Poller) -> bool needs { std.sys.Poll } {
@@ -817,7 +917,7 @@ priv fn register_metrics_listener(mut s: Server, mut poll: std.sys.Poller) -> bo
 }
 
 /// Serves on `listener` from `poll` until SIGTERM (returns 0) or waiting fails (returns 1).
-pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, closing_timeout_ms: u64, log_level: u8, move metrics_fd: Option<std.os.Fd>, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, closing_timeout_ms: u64, connect_timeout_ms: u64, metrics_timeout_ms: u64, log_level: u8, move metrics_fd: Option<std.os.Fd>, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
     let started: Option<Server> = try { .Some(Server.new(limits)?) } catch { std.os.Errno { .. } => .None }
     let .Some(s) = started else {
         close_fd_opt(move metrics_fd)
@@ -828,6 +928,8 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, closin
     s.metrics_fd = metrics_fd
     close_fd_opt(move old_metrics)
     s.log_level = log_level
+    s.connect_timeout_ms = connect_timeout_ms
+    s.metrics_timeout_ms = metrics_timeout_ms
     s.started_ms = now_ms()
     configure_policy(mut s.broker, move auth, move acl)
     defer close_server(move s)
@@ -856,11 +958,15 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, closin
         if sig_opt is .Some(_) {
             break true
         }
+        begin_auth_round(mut s.broker)
         let now = now_ms()
         let dl = deadline(mut s.broker)
         let work = has_work(s.broker)
         let closing_dl = server_closing_deadline(mut s, closing_timeout_ms)
-        let timeout: Option<u64> = .Some(wait_timeout_ns(work, now, dl, closing_dl, SIGNAL_POLL_NS))
+        let connect_dl = server_connect_deadline(mut s)
+        let http_dl = server_http_deadline(s)
+        let server_dl = min_deadline(min_deadline(closing_dl, connect_dl), http_dl)
+        let timeout: Option<u64> = .Some(wait_timeout_ns(work, now, dl, server_dl, SIGNAL_POLL_NS))
         let failed: Option<std.sys.IoError> = try {
             let _ = std.sys.Poll.wait(mut poll, mut ready, timeout)?
             let now2 = now_ms()
@@ -872,13 +978,14 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, closin
                 if token == LISTENER_TOKEN {
                     accept_all(mut s, mut poll, listener, now2, round)
                 } else if token == METRICS_LISTENER_TOKEN {
-                    accept_all_http(mut s, mut poll)
+                    accept_all_http(mut s, mut poll, now2)
                 } else if token >= HTTP_TOKEN_BASE && token < LISTENER_TOKEN {
                     on_http_event(mut s, mut poll, token, ev.hangup || ev.error, now2)
                 } else {
                     on_client(mut s, mut poll, token, ev.writable, ev.hangup || ev.error, ev.error, now2, round)
                 }
             }
+            let _ = expire_http(mut s, mut poll, now2)
             service(mut s.broker, now2)
             tick(mut s.broker, now2)
             sweep_round(mut s, mut poll, now2, closing_timeout_ms)
@@ -942,7 +1049,7 @@ priv fn compact_journal_if_due(mut store: Store, b: Broker) -> bool needs { std.
 
 /// Serves with durable persistence enabled (`data_dir` non-empty). Returns 0 on graceful
 /// SIGTERM shutdown (after snapshot compaction), 1 on any I/O or persistence failure.
-priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, data_dir: str, closing_timeout_ms: u64, log_level: u8, move metrics_fd: Option<std.os.Fd>, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Limits, data_dir: str, closing_timeout_ms: u64, connect_timeout_ms: u64, metrics_timeout_ms: u64, log_level: u8, move metrics_fd: Option<std.os.Fd>, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
     let seed_opt: Option<[u8; 16]> = try { .Some(random_seed()?) } catch { std.os.Errno { .. } => .None }
     let .Some(seed) = seed_opt else {
         close_fd_opt(move metrics_fd)
@@ -990,6 +1097,8 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
     s.metrics_fd = metrics_fd
     close_fd_opt(move old_metrics)
     s.log_level = log_level
+    s.connect_timeout_ms = connect_timeout_ms
+    s.metrics_timeout_ms = metrics_timeout_ms
     s.started_ms = now_ms()
     defer close_server(move s)
     let last_saved = export_state(s.broker)
@@ -1010,11 +1119,15 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
         if sig_opt is .Some(_) {
             break true
         }
+        begin_auth_round(mut s.broker)
         let now = now_ms()
         let dl = deadline(mut s.broker)
         let work = has_work(s.broker)
         let closing_dl = server_closing_deadline(mut s, closing_timeout_ms)
-        let timeout: Option<u64> = .Some(wait_timeout_ns(work, now, dl, closing_dl, SIGNAL_POLL_NS))
+        let connect_dl = server_connect_deadline(mut s)
+        let http_dl = server_http_deadline(s)
+        let server_dl = min_deadline(min_deadline(closing_dl, connect_dl), http_dl)
+        let timeout: Option<u64> = .Some(wait_timeout_ns(work, now, dl, server_dl, SIGNAL_POLL_NS))
         let ready = Vec.with_capacity(std.sys.POLL_BATCH)
         let failed: Option<std.sys.IoError> = try {
             let _ = std.sys.Poll.wait(mut poll, mut ready, timeout)?
@@ -1027,13 +1140,14 @@ priv fn run_persistent(listener: std.os.Fd, mut poll: std.sys.Poller, limits: Li
                 if token == LISTENER_TOKEN {
                     accept_all(mut s, mut poll, listener, now2, round)
                 } else if token == METRICS_LISTENER_TOKEN {
-                    accept_all_http(mut s, mut poll)
+                    accept_all_http(mut s, mut poll, now2)
                 } else if token >= HTTP_TOKEN_BASE && token < LISTENER_TOKEN {
                     on_http_event(mut s, mut poll, token, ev.hangup || ev.error, now2)
                 } else {
                     on_client(mut s, mut poll, token, ev.writable, ev.hangup || ev.error, ev.error, now2, round)
                 }
             }
+            let _ = expire_http(mut s, mut poll, now2)
             service(mut s.broker, now2)
             tick(mut s.broker, now2)
             .None
@@ -1103,7 +1217,7 @@ priv fn close_fd_opt(move o: Option<std.os.Fd>) needs { std.sys.Net } {
     }
 }
 
-pub fn serve(listen: std.sys.SocketAddr, limits: Limits, data_dir: str, closing_timeout_ms: u64, log_level: u8, move metrics_listen: Option<std.sys.SocketAddr>, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+pub fn serve(listen: std.sys.SocketAddr, limits: Limits, data_dir: str, closing_timeout_ms: u64, connect_timeout_ms: u64, metrics_timeout_ms: u64, log_level: u8, move metrics_listen: Option<std.sys.SocketAddr>, move auth: AuthPolicy, move acl: AclPolicy) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
     let listen_text = std.sys.SocketAddr.text(listen)
     let metrics_fd: Option<std.os.Fd> = match metrics_listen {
         .None => .None,
@@ -1171,9 +1285,9 @@ pub fn serve(listen: std.sys.SocketAddr, limits: Limits, data_dir: str, closing_
         print_log_line(now_ms(), LOG_INFO, "listen", "addr=${listen_text}")
     }
     let code = if data_dir.is_empty() {
-        run(listener, mut q, limits, closing_timeout_ms, log_level, move metrics_fd, move auth, move acl)
+        run(listener, mut q, limits, closing_timeout_ms, connect_timeout_ms, metrics_timeout_ms, log_level, move metrics_fd, move auth, move acl)
     } else {
-        run_persistent(listener, mut q, limits, data_dir, closing_timeout_ms, log_level, move metrics_fd, move auth, move acl)
+        run_persistent(listener, mut q, limits, data_dir, closing_timeout_ms, connect_timeout_ms, metrics_timeout_ms, log_level, move metrics_fd, move auth, move acl)
     }
     std.sys.Poll.close(mut q) ?? ()
     std.sys.Net.close_quiet(move listener)
@@ -1227,4 +1341,12 @@ test "poll timeout takes earliest of kernel deadline, closing deadline and signa
     assert wait_timeout_ns(false, 1000, 1200, 1100, SIGNAL_POLL_NS) == SIGNAL_POLL_NS
     assert wait_timeout_ns(false, 1000, 900, NO_DEADLINE, SIGNAL_POLL_NS) == 0
     assert wait_timeout_ns(false, 1000, NO_DEADLINE, 900, SIGNAL_POLL_NS) == 0
+}
+
+test "runtime min deadline picks the earliest timer" {
+    assert min_deadline(NO_DEADLINE, NO_DEADLINE) == NO_DEADLINE
+    assert min_deadline(123, NO_DEADLINE) == 123
+    assert min_deadline(NO_DEADLINE, 456) == 456
+    assert min_deadline(500, 400) == 400
+    assert min_deadline(400, 500) == 400
 }

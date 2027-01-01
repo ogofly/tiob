@@ -15,6 +15,8 @@ pub struct Config {
     pub acl_file: str
     pub allow_anonymous: bool
     pub closing_timeout_ms: u64
+    pub connect_timeout_ms: u64
+    pub metrics_timeout_ms: u64
     pub limits: Limits
     pub log_level: u8
     pub metrics_listen: Option<std.sys.SocketAddr>
@@ -39,6 +41,8 @@ pub fn parse_log_level(text: str) -> u8 fails { ConfigError } {
 pub const MAX_CONFIG_FILE: u64 = 1048576
 
 pub const DEFAULT_CLOSING_TIMEOUT_MS: u64 = 5000
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10000
+pub const DEFAULT_METRICS_TIMEOUT_MS: u64 = 5000
 
 priv struct FileConfig {
     listen: Option<std.sys.SocketAddr>
@@ -47,6 +51,8 @@ priv struct FileConfig {
     acl_file: Option<str>
     allow_anonymous: Option<bool>
     closing_timeout_ms: Option<u64>
+    connect_timeout_ms: Option<u64>
+    metrics_timeout_ms: Option<u64>
     max_packet: Option<u64>
     max_outbox: Option<u64>
     max_inbox: Option<u64>
@@ -70,6 +76,8 @@ priv fn empty_file_config() -> FileConfig {
         acl_file: .None,
         allow_anonymous: .None,
         closing_timeout_ms: .None,
+        connect_timeout_ms: .None,
+        metrics_timeout_ms: .None,
         max_packet: .None,
         max_outbox: .None,
         max_inbox: .None,
@@ -205,6 +213,12 @@ pub fn parse_config_text(text: str) -> FileConfig fails { ConfigError } {
         } else if key == "closing_timeout_ms" {
             if cfg.closing_timeout_ms is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
             cfg.closing_timeout_ms = .Some(parse_positive(key, value)?)
+        } else if key == "connect_timeout_ms" {
+            if cfg.connect_timeout_ms is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.connect_timeout_ms = .Some(parse_positive(key, value)?)
+        } else if key == "metrics_timeout_ms" {
+            if cfg.metrics_timeout_ms is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
+            cfg.metrics_timeout_ms = .Some(parse_positive(key, value)?)
         } else if key == "max_packet" {
             if cfg.max_packet is .Some(_) { fail ConfigError { message: "duplicate config key: ${key}" } }
             cfg.max_packet = .Some(parse_positive(key, value)?)
@@ -391,6 +405,8 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { ConfigE
     let acl_file = pick_str(file.acl_file, env_text("TIO_ACL_FILE"), "")
     let allow_anonymous = pick_bool(file.allow_anonymous, env_bool_opt("TIO_ALLOW_ANONYMOUS")?, false)
     let closing_timeout_ms = pick_u64(file.closing_timeout_ms, env_positive_opt("TIO_CLOSING_TIMEOUT_MS")?, DEFAULT_CLOSING_TIMEOUT_MS)
+    let connect_timeout_ms = pick_u64(file.connect_timeout_ms, env_positive_opt("TIO_CONNECT_TIMEOUT_MS")?, DEFAULT_CONNECT_TIMEOUT_MS)
+    let metrics_timeout_ms = pick_u64(file.metrics_timeout_ms, env_positive_opt("TIO_METRICS_TIMEOUT_MS")?, DEFAULT_METRICS_TIMEOUT_MS)
     let log_level = match env_text("TIO_LOG_LEVEL") {
         .None => LOG_INFO,
         .Some(text) => parse_log_level(text)?,
@@ -410,6 +426,8 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { ConfigE
         acl_file: acl_file,
         allow_anonymous: allow_anonymous,
         closing_timeout_ms: closing_timeout_ms,
+        connect_timeout_ms: connect_timeout_ms,
+        metrics_timeout_ms: metrics_timeout_ms,
         limits: limits,
         log_level: log_level,
         metrics_listen: metrics_listen,
@@ -417,7 +435,7 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { ConfigE
 }
 
 test "config text parses comments, whitespace and all keys" {
-    let text = "# tio config\n\n listen = 0.0.0.0:1884 \nmax_sessions = 3\ndata_dir = /tmp/d\nusers_file = u\nacl_file = a\nallow_anonymous = 1\nclosing_timeout_ms = 250\nmax_packet = 10\nmax_outbox = 20\nmax_inbox = 30\nmax_subscriptions = 40\nmax_retained = 50\nmax_retained_bytes = 60\nmax_stored_bytes = 70\nmax_inflight = 80\nretry_ms = 90\nmax_queued_bytes = 100\nsession_expiry_ms = 110\nmax_offline_sessions = 120\n"
+    let text = "# tio config\n\n listen = 0.0.0.0:1884 \nmax_sessions = 3\ndata_dir = /tmp/d\nusers_file = u\nacl_file = a\nallow_anonymous = 1\nclosing_timeout_ms = 250\nconnect_timeout_ms = 130\nmetrics_timeout_ms = 140\nmax_packet = 10\nmax_outbox = 20\nmax_inbox = 30\nmax_subscriptions = 40\nmax_retained = 50\nmax_retained_bytes = 60\nmax_stored_bytes = 70\nmax_inflight = 80\nretry_ms = 90\nmax_queued_bytes = 100\nsession_expiry_ms = 110\nmax_offline_sessions = 120\n"
     let c = parse_config_text(text)?
     if c.listen is .Some(addr) {
         assert std.sys.SocketAddr.text(addr) == "0.0.0.0:1884"
@@ -425,6 +443,7 @@ test "config text parses comments, whitespace and all keys" {
         assert false
     }
     assert (c.max_sessions ?? 0u64) == 3 && (c.closing_timeout_ms ?? 0u64) == 250
+    assert (c.connect_timeout_ms ?? 0u64) == 130 && (c.metrics_timeout_ms ?? 0u64) == 140
     assert (c.data_dir ?? "") == "/tmp/d" && (c.users_file ?? "") == "u" && (c.acl_file ?? "") == "a"
     assert (c.allow_anonymous ?? false) == true
     assert (c.max_packet ?? 0u64) == 10 && (c.max_outbox ?? 0u64) == 20 && (c.max_inbox ?? 0u64) == 30
@@ -448,6 +467,9 @@ test "config text rejects unknown, malformed, duplicate and bad values" {
         "max_sessions = 999999999999999999999999\n",
         "allow_anonymous = 2\n",
         "closing_timeout_ms = 0\n",
+        "connect_timeout_ms = 0\n",
+        "metrics_timeout_ms = abc\n",
+        "connect_timeout_ms = 2\nconnect_timeout_ms = 3\n",
         "max_sessions = 2\nmax_sessions = 3\n",
     ]
     for i in 0..bad.len() {
@@ -488,4 +510,23 @@ test "precedence picks env, then file, then default" {
     assert pick_u64(.None, .None, 9) == 9
     assert pick_bool(.Some(true), .Some(false), true) == false
     assert pick_bool(.None, .None, true) == true
+}
+
+test "connect and metrics timeout config keys parse and reject invalid values" {
+    let c = parse_config_text("connect_timeout_ms = 1234\nmetrics_timeout_ms = 5678\n")?
+    assert (c.connect_timeout_ms ?? 0u64) == 1234 && (c.metrics_timeout_ms ?? 0u64) == 5678
+    let bad: Vec<str> = [
+        "connect_timeout_ms = 0\n",
+        "connect_timeout_ms = -1\n",
+        "metrics_timeout_ms = 0\n",
+        "metrics_timeout_ms = 1.5\n",
+        "metrics_timeout_ms = 1\nmetrics_timeout_ms = 2\n",
+    ]
+    for i in 0..bad.len() {
+        let ok = try { let _c = parse_config_text(bad[i])?; true } catch { ConfigError { .. } => false }
+        assert !ok
+    }
+    assert parse_positive("TIO_CONNECT_TIMEOUT_MS", "1")? == 1
+    let zero_ok = try { let _n = parse_positive("TIO_METRICS_TIMEOUT_MS", "0")?; true } catch { ConfigError { .. } => false }
+    assert !zero_ok
 }

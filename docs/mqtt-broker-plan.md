@@ -210,6 +210,23 @@ main.blood                   示例入口
 - 验收项：`tests/obs` 3 项（结构化日志连接/断开原因含 keepalive 超时；认证/ACL 事件与级别过滤、无密码泄漏；Prometheus 指标增量与 HTTP 行为/非阻塞/错误启动）；回归 `verify-all.sh` 全绿
 - 限制写 README：日志格式无转义规范（含空格/换行的 client id/topic 会破坏字段解析，生产可后续加引号/JSON）；指标仅在主线程更新，重启归零；无直方图/延迟指标；metrics 端点无鉴权（应绑内网/本机）
 
+### P7 全面验证加固：模型检查、随机差分、故障注入、健壮性与崩溃 soak（完成）
+
+对照 Mosquitto 2.1.2 + 净室/模型方法补齐深度验证，发现并修复真实缺口：
+
+- **P7a 模型检查/不变量**：纯内核小上限有界状态探索 + 强不变量（会话/订阅/retained trie、stored 记账独立重算、消息引用计数/空闲表、定时器堆、工作队列/dirty、outbox/背压、QoS1/2 协议语义、会话所有权/过期/顶替）；对植入故障做杀死验证
+- **P7b 随机差分 fuzz**（`tests/diff/diff_fuzz.py`，`scripts/verify-difffuzz.sh`）：flow（多客户端随机 SUBSCRIBE/UNSUBSCRIBE/PUBLISH QoS0/1/2/retain/will/ack/DISCONNECT/异常断线）、mutate（合法帧变异/截断/随机字节）、connect（随机 flags/keepalive/cid/extra）；逐步骤对比 Mosquitto 回包与 EOF；自带场景保存与 `--repro`；归一化仅限非规范顺序（control 与 PUBLISH 交错、重叠订阅同消息副本顺序）；已知校验顺序差异（空 client id+clean=0 且畸形 CONNECT：Mosquitto 先回 0x02、tio 严格关闭）显式计数并验证精确模式
+- **P7c 故障注入**（`tests/faults/fs_faults.py` + `fault_shim.c`，`scripts/verify-faults.sh`，Linux LD_PRELOAD/Docker）：journal write EIO / fsync ENOSPC 时不得发 PUBACK 且非零退出、重启健康；SIGTERM snapshot rename ENOSPC 时退出非零、journal 不截断、已确认 retained/持久会话重启后完整
+- **P7d 健壮性/DoS**（`tests/hardening/hardening_broker.py`，`scripts/verify-hardening.sh`）：
+  - 早拒绝畸形固定头（对齐 Mosquitto）：未 CONNECT 时首字节非 CONNECT 立即关闭；CONNECT 后 type 0 立即关闭；PUBACK/PUBREC/PUBREL/PUBCOMP/UNSUBACK RL!=2、PINGREQ/PINGRESP/DISCONNECT RL!=0 在 varint 完成即关闭，不等 body；正确长度残缺 body 仍等待；早关闭仍触发遗嘱
+  - `connect_timeout_ms` / `TIO_CONNECT_TIMEOUT_MS`（默认 10000）：半开/未完成 CONNECT 连接超时关闭，释放会话槽/FD，已连接 keepalive=0 会话不受影响
+  - `metrics_timeout_ms` / `TIO_METRICS_TIMEOUT_MS`（默认 5000）：metrics HTTP 慢连接/残缺请求超时关闭并回收 FD，不阻塞 MQTT/其他 scrape
+  - 认证哈希隔离：用户文件 600k 迭代 PBKDF2 下 20 个并发错误登录期间，健康连接 PING 延迟有界（<500ms），所有失败登录最终被拒
+- **P7e 持久化崩溃 soak**（`tests/soak/persistent_soak.py`，`scripts/verify-soak-persistent.sh`）：3 个 QoS1 发布者 + 1 个 clean=0 持久订阅者，反复 SIGKILL/重启；每个收到 PUBACK 的消息必须最终至少送达一次（允许重复），持久会话/订阅跨崩溃保留
+- **结果**：模型检查 9 项（136 单测，穷举 3876 状态 + 6×220 步随机游走，7 类植入故障全杀，无新内核 bug）；差分 fuzz flow/mutate/connect 45 例 0 divergence（归一化非规范顺序/PID，1 类 connect 校验顺序差异登记）；加固 4 项（早拒绝畸形固定头、半开 CONNECT 超时、metrics HTTP 空闲超时、600k PBKDF2 20 并发洪泛下健康 PING <500ms）；故障注入 3 项（journal write/fsync 失败不发 PUBACK、snapshot rename 失败不丢已确认状态）；崩溃 soak 6 轮 5078 条 PUBACK 消息 100% 最终送达（14 重复）；既有全部门禁 + `verify-all.sh` 全绿
+- 出口：上述新门禁全绿；全部既有门禁 `verify-all.sh` 全绿；Linux Docker 复验；发现的真实 broker 缺口修复并提交（已达成）
+- 后续（仍不做）：24h 长稳、多线程 recv/send、MQTT 5.0/WebSocket、部署产物、日志转义与延迟指标
+
 ### 后续（待做）
 
 - **P5b 后续**：部署产物（systemd/容器）、日志结构化 JSON/转义、延迟直方图、`$SYS` 主题（可选）

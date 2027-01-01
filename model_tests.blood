@@ -1,0 +1,2699 @@
+/// Bounded state-machine invariant checker and deterministic model checks for the pure kernel.
+namespace tio
+
+// ---- runtime output oracle ----
+
+priv struct Ledger {
+    out: Vec<u64>,
+    q1: Vec<u64>,
+}
+
+priv fn ledger_new() -> Ledger {
+    Ledger { out: Vec.new(), q1: Vec.new() }
+}
+
+priv fn ledger_ensure(mut l: Ledger, h: u64) {
+    while l.out.len() <= h {
+        l.out.push(0)
+        l.q1.push(0)
+    }
+}
+
+priv fn ledger_reset(mut l: Ledger, h: u64) {
+    ledger_ensure(mut l, h)
+    l.out[h] = 0
+    l.q1[h] = 0
+}
+
+priv fn ledger_add(mut l: Ledger, h: u64, bytes: u64, q1: u64) {
+    ledger_ensure(mut l, h)
+    l.out[h] += bytes
+    l.q1[h] += q1
+}
+
+priv fn ledger_pay(mut l: Ledger, h: u64, n: u64) {
+    ledger_ensure(mut l, h)
+    let cur = l.out[h]
+    let paid = if n >= cur { cur } else { n }
+    l.out[h] = cur - paid
+    let q1 = l.q1[h]
+    let q1_paid = if paid >= q1 { q1 } else { paid }
+    l.q1[h] = q1 - q1_paid
+}
+
+/// One decoded server frame from take_out bytes.
+priv struct OutFrame {
+    typ: u8,
+    flags: u8,
+    qos: u8,
+    dup: bool,
+    retain: bool,
+    pid: u16,
+    topic: str,
+    payload: Vec<u8>,
+    body: Vec<u8>,
+    total: u64,
+}
+
+/// Parses and validates all server frames in `data`; ok=false on any malformed or unexpected frame.
+priv fn out_q1_bytes(data: [u8]) -> (u64, bool) {
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    buf.push_bytes(data)
+    let q1: u64 = 0
+    loop {
+        if buf.is_empty() {
+            return (q1, true)
+        }
+        match peek_frame(buf.view_of(), MAX_PACKET) {
+            .Ready { kind, total, body_at } => {
+                if total < 2 || total > buf.len() {
+                    return (q1, false)
+                }
+                let typ = kind >> 4
+                let flags = kind & 15
+                let body = buf.view_range(body_at, total)
+                if typ == 2 {
+                    if flags != 0 || body.len() != 2 {
+                        return (q1, false)
+                    }
+                } else if typ == 3 {
+                    let qos = (flags >> 1) & 3
+                    let dup = (flags & 8) != 0
+                    if qos > 2 || (qos == 0 && dup) {
+                        return (q1, false)
+                    }
+                    if body.len() < 2 {
+                        return (q1, false)
+                    }
+                    let tlen = (body[0].to_u64() << 8) | body[1].to_u64()
+                    let need = 2 + tlen + if qos > 0 { 2 } else { 0 }
+                    if body.len() < need {
+                        return (q1, false)
+                    }
+                    if qos > 0 {
+                        q1 += total
+                    }
+                } else if typ == 4 || typ == 5 || typ == 6 || typ == 7 {
+                    if body.len() != 2 {
+                        return (q1, false)
+                    }
+                    if typ == 6 {
+                        if flags != 2 {
+                            return (q1, false)
+                        }
+                    } else if flags != 0 {
+                        return (q1, false)
+                    }
+                } else if typ == 9 {
+                    if flags != 0 || body.len() < 3 {
+                        return (q1, false)
+                    }
+                } else if typ == 11 || typ == 13 {
+                    if flags != 0 {
+                        return (q1, false)
+                    }
+                    if typ == 11 && body.len() != 2 {
+                        return (q1, false)
+                    }
+                    if typ == 13 && body.len() != 0 {
+                        return (q1, false)
+                    }
+                } else {
+                    return (q1, false)
+                }
+                buf.consume(total)
+            },
+            _ => return (q1, false),
+        }
+    }
+}
+
+priv fn parse_out(data: [u8]) -> Vec<OutFrame> {
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    buf.push_bytes(data)
+    let frames: Vec<OutFrame> = []
+    loop {
+        if buf.is_empty() {
+            break
+        }
+        match peek_frame(buf.view_of(), MAX_PACKET) {
+            .Ready { kind, total, body_at } => {
+                let typ = kind >> 4
+                let flags = kind & 15
+                let body = buf.view_range(body_at, total)
+                let qos: u8 = if typ == 3 { (flags >> 1) & 3 } else { 0 }
+                let dup = typ == 3 && (flags & 8) != 0
+                let retain = typ == 3 && (flags & 1) != 0
+                let pid: u16 = if typ == 3 && qos > 0 && body.len() >= 4 {
+                    let tlen = (body[0].to_u64() << 8) | body[1].to_u64()
+                    if 2 + tlen + 2 <= body.len() {
+                        (body[2 + tlen].to_u16() << 8) | body[3 + tlen].to_u16()
+                    } else { 0 }
+                } else if (typ == 4 || typ == 5 || typ == 6 || typ == 7) && body.len() >= 2 {
+                    (body[0].to_u16() << 8) | body[1].to_u16()
+                } else { 0 }
+                let topic_s: str = ""
+                let payload_v: Vec<u8> = Vec.new()
+                if typ == 3 && body.len() >= 2 {
+                    let tlen = (body[0].to_u64() << 8) | body[1].to_u64()
+                    let tend = 2 + tlen
+                    if tend <= body.len() {
+                        topic_s = std.text.from_utf8_lossy(body[2..tend])
+                        let pstart = if qos > 0 { tend + 2 } else { tend }
+                        if pstart <= body.len() {
+                            payload_v = body[pstart..body.len()].to_vec()
+                        }
+                    }
+                }
+                frames.push(OutFrame {
+                    typ: typ,
+                    flags: flags,
+                    qos: qos,
+                    dup: dup,
+                    retain: retain,
+                    pid: pid,
+                    topic: topic_s,
+                    payload: payload_v,
+                    body: body.to_vec(),
+                    total: total,
+                })
+                buf.consume(total)
+            },
+            _ => break,
+        }
+    }
+    frames
+}
+
+// ---- invariant checker ----
+
+priv fn set_err(mut err: str, msg: str) {
+    if err.is_empty() {
+        err = msg.clone()
+    }
+}
+
+priv fn zeroes(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        v.push(0)
+    }
+    v
+}
+
+/// Full-state invariant check. Returns "" when every invariant holds; mutates only via deadline's
+/// timer-heap normalization. `now` is the model's current logical time.
+priv fn invariant_error(mut b: Broker, now: u64, ledger: Ledger) -> str {
+    let err: str = ""
+    let expected_refs = zeroes(b.messages.len())
+    let stored_calc: u64 = 0
+    let ret_stored: u64 = 0
+    let ret_bytes_calc: u64 = 0
+    let ret_alive_count: u64 = 0
+    let live_count: u64 = 0
+    let offline_count: u64 = 0
+    let client_map_count: u64 = 0
+    let filter_total: u64 = 0
+
+    // ---- session slab, maps, per-session state, accounting ----
+    for i in 0..b.sessions.len() {
+        if !b.sessions[i].alive {
+            if b.sessions[i].handle != 0 || !b.sessions[i].client_id.is_empty()
+                || !b.sessions[i].owner.is_empty() || b.sessions[i].persistent
+                || b.sessions[i].offline || b.sessions[i].connected
+                || !b.sessions[i].filters.is_empty() || !b.sessions[i].grants.is_empty()
+                || !b.sessions[i].inbox.is_empty() || !b.sessions[i].outbox.is_empty()
+                || b.sessions[i].outbox_len != 0 || b.sessions[i].outbox_qos1 != 0
+                || b.sessions[i].inflight_out != 0 || b.sessions[i].inflight_qos1 != 0
+                || !b.sessions[i].inflight.is_empty() || !b.sessions[i].waiting.is_empty()
+                || !b.sessions[i].pending_in.is_empty() || b.sessions[i].waiting_bytes != 0
+                || !b.sessions[i].replay.is_empty() || b.sessions[i].backpressured
+                || b.sessions[i].keepalive != 0 || b.sessions[i].closing
+                || b.sessions[i].work_queued || b.sessions[i].timer_token != 0
+                || b.sessions[i].expiry_token != 0 {
+                set_err(mut err, "dead session slot ${i} has stale state")
+            }
+        } else {
+            let h = b.sessions[i].handle
+            if h != 0 {
+                live_count += 1
+                match b.by_handle.get_cloned(h) {
+                    .Some(sl) => if sl != i {
+                        set_err(mut err, "by_handle[${h}]=${sl}, expected slot ${i}")
+                    },
+                    .None => set_err(mut err, "alive session ${i} handle ${h} missing from by_handle"),
+                }
+                if b.sessions[i].offline {
+                    set_err(mut err, "session ${i} is offline but has handle ${h}")
+                }
+            } else {
+                if !b.sessions[i].offline {
+                    set_err(mut err, "alive session ${i} has no handle but is not offline")
+                }
+            }
+            let cid = b.sessions[i].client_id.clone()
+            if !cid.is_empty() {
+                client_map_count += 1
+                match b.by_client.get_cloned_str(cid) {
+                    .Some(sl) => if sl != i {
+                        set_err(mut err, "by_client[${cid}]=${sl}, expected slot ${i}")
+                    },
+                    .None => set_err(mut err, "alive session ${i} client ${cid} missing from by_client"),
+                }
+                stored_calc += cid.len()
+            }
+            if cid.is_empty() && b.sessions[i].offline {
+                set_err(mut err, "offline session ${i} has empty client id")
+            }
+            if b.sessions[i].connected && h == 0 {
+                set_err(mut err, "connected session ${i} has handle 0")
+            }
+            if b.sessions[i].connected && b.sessions[i].offline {
+                set_err(mut err, "session ${i} is both connected and offline")
+            }
+            if b.sessions[i].closing && b.sessions[i].offline {
+                set_err(mut err, "offline session ${i} is closing")
+            }
+            if b.sessions[i].persistent && !b.sessions[i].offline && !b.sessions[i].connected && cid.is_empty() {
+                set_err(mut err, "persistent session ${i} has no client id")
+            }
+            if !b.sessions[i].persistent && b.sessions[i].offline {
+                set_err(mut err, "clean session ${i} is offline")
+            }
+            if !b.sessions[i].persistent && b.sessions[i].expiry_token != 0 {
+                set_err(mut err, "clean session ${i} has expiry token")
+            }
+            if b.sessions[i].offline {
+                offline_count += 1
+                if !b.sessions[i].persistent {
+                    set_err(mut err, "offline session ${i} is not persistent")
+                }
+                if b.sessions[i].connected || h != 0 {
+                    set_err(mut err, "offline session ${i} still has connection state")
+                }
+                if b.sessions[i].expiry_token == 0 {
+                    set_err(mut err, "offline session ${i} has no expiry token")
+                }
+                if !b.sessions[i].outbox.is_empty() || b.sessions[i].outbox_len != 0
+                    || b.sessions[i].outbox_qos1 != 0 || b.sessions[i].inflight_out != 0
+                    || b.sessions[i].inflight_qos1 != 0 || !b.sessions[i].inbox.is_empty()
+                    || !b.sessions[i].replay.is_empty() || b.sessions[i].backpressured
+                    || b.sessions[i].closing || b.sessions[i].keepalive != 0
+                    || b.sessions[i].timer_token != 0 || b.sessions[i].will.is_some() {
+                    set_err(mut err, "offline session ${i} has stale connection buffers/timers")
+                }
+            }
+            if !b.sessions[i].connected && !b.sessions[i].offline {
+                if !cid.is_empty() || b.sessions[i].persistent || !b.sessions[i].filters.is_empty()
+                    || !b.sessions[i].inflight.is_empty() || !b.sessions[i].waiting.is_empty()
+                    || !b.sessions[i].pending_in.is_empty() || !b.sessions[i].replay.is_empty()
+                    || b.sessions[i].expiry_token != 0 {
+                    set_err(mut err, "unconnected session ${i} has connected-only state")
+                }
+            }
+            if b.sessions[i].connected && cid.is_empty() {
+                set_err(mut err, "connected session ${i} has empty client id")
+            }
+
+            // filter/grant alignment and uniqueness
+            if b.sessions[i].filters.len() != b.sessions[i].grants.len() {
+                set_err(mut err, "session ${i} filters/grants length mismatch")
+            }
+            filter_total += b.sessions[i].filters.len()
+            for j in 0..b.sessions[i].filters.len() {
+                let flen = b.sessions[i].filters[j].len()
+                stored_calc += flen
+                if b.sessions[i].filters[j].is_empty() {
+                    set_err(mut err, "session ${i} filter ${j} empty")
+                }
+                if j < b.sessions[i].grants.len() && b.sessions[i].grants[j] > 2 {
+                    set_err(mut err, "session ${i} grant ${j} > 2")
+                }
+                for k in (j + 1)..b.sessions[i].filters.len() {
+                    if b.sessions[i].filters[j] == b.sessions[i].filters[k] {
+                        set_err(mut err, "session ${i} duplicate filter ${b.sessions[i].filters[j]}")
+                    }
+                }
+            }
+
+            // outbox frames and counts
+            let calc_len: u64 = 0
+            let calc_q1: u64 = 0
+            for j in 0..b.sessions[i].outbox.len() {
+                match b.sessions[i].outbox[j] {
+                    .Control { bytes } => {
+                        let bl = bytes.len()
+                        calc_len += bl
+                        if bl == 0 {
+                            set_err(mut err, "session ${i} empty control frame")
+                        }
+                    },
+                    .Publish { msg, retain: _ } => {
+                        if msg >= b.messages.len() || !b.messages[msg].alive {
+                            set_err(mut err, "session ${i} outbox publish refs invalid msg ${msg}")
+                        } else {
+                            calc_len += publish_frame_len(b.messages[msg].topic.len(), b.messages[msg].payload.len())
+                            expected_refs[msg] += 1
+                        }
+                    },
+                    .Qos { msg, retain: _, pid, dup: _, qos } => {
+                        if msg >= b.messages.len() || !b.messages[msg].alive {
+                            set_err(mut err, "session ${i} outbox qos refs invalid msg ${msg}")
+                        } else {
+                            let fl = publish_qos_frame_len(b.messages[msg].topic.len(), b.messages[msg].payload.len())
+                            calc_len += fl
+                            calc_q1 += fl
+                            expected_refs[msg] += 1
+                        }
+                        if qos != 1 && qos != 2 {
+                            set_err(mut err, "session ${i} outbox qos item has qos ${qos}")
+                        }
+                        if pid == 0 {
+                            set_err(mut err, "session ${i} outbox qos item has pid 0")
+                        }
+                    },
+                }
+            }
+            if calc_len != b.sessions[i].outbox_len {
+                set_err(mut err, "session ${i} outbox_len=${b.sessions[i].outbox_len}, computed ${calc_len}")
+            }
+            if calc_q1 != b.sessions[i].outbox_qos1 {
+                set_err(mut err, "session ${i} outbox_qos1=${b.sessions[i].outbox_qos1}, computed ${calc_q1}")
+            }
+            if b.sessions[i].outbox_qos1 > b.sessions[i].outbox_len {
+                set_err(mut err, "session ${i} outbox_qos1 > outbox_len")
+            }
+            if b.sessions[i].inflight_qos1 > b.sessions[i].inflight_out {
+                set_err(mut err, "session ${i} inflight_qos1 > inflight_out")
+            }
+            if h < ledger.out.len() {
+                if b.sessions[i].inflight_out != ledger.out[h] {
+                    set_err(mut err, "session ${i} inflight_out=${b.sessions[i].inflight_out}, oracle ${ledger.out[h]}")
+                }
+                if b.sessions[i].inflight_qos1 != ledger.q1[h] {
+                    set_err(mut err, "session ${i} inflight_qos1=${b.sessions[i].inflight_qos1}, oracle ${ledger.q1[h]}")
+                }
+            } else if b.sessions[i].inflight_out != 0 || b.sessions[i].inflight_qos1 != 0 {
+                set_err(mut err, "session ${i} has inflight_out bytes but no ledger entry")
+            }
+            let rendered = b.sessions[i].outbox_len + b.sessions[i].inflight_out
+            let q1_rendered = b.sessions[i].outbox_qos1 + b.sessions[i].inflight_qos1
+            let ctrl = if rendered >= q1_rendered { rendered - q1_rendered } else { 0 }
+            if q1_rendered > rendered {
+                set_err(mut err, "session ${i} q1 rendered exceeds rendered")
+            }
+            stored_calc += ctrl
+
+            // backpressure / outbox bounds / read gate
+            let pending = rendered
+            if !b.sessions[i].closing && pending > b.limits.max_outbox {
+                set_err(mut err, "session ${i} not closing but pending ${pending} > max_outbox")
+            }
+            if !b.sessions[i].backpressured && pending >= outbox_high(b.limits) {
+                set_err(mut err, "session ${i} pending ${pending} >= high but not backpressured")
+            }
+            if b.sessions[i].backpressured && pending <= outbox_low(b.limits) {
+                set_err(mut err, "session ${i} pending ${pending} <= low but still backpressured")
+            }
+            if h != 0 {
+                let want_read = !b.sessions[i].closing && !b.sessions[i].offline && !b.sessions[i].backpressured
+                if should_read(b, h) != want_read {
+                    set_err(mut err, "session ${i} should_read disagrees with state")
+                }
+                if is_closing(b, h) != b.sessions[i].closing {
+                    set_err(mut err, "session ${i} is_closing disagrees with state")
+                }
+                if has_outbox(b, h) != !b.sessions[i].outbox.is_empty() {
+                    set_err(mut err, "session ${i} has_outbox disagrees with outbox")
+                }
+                let has_work_s = session_has_work(b, b.sessions[i])
+                if has_work_for(b, h) != has_work_s {
+                    set_err(mut err, "session ${i} has_work_for disagrees with session_has_work")
+                }
+            }
+
+            // inflight entries
+            if b.sessions[i].inflight.len() > b.limits.max_inflight {
+                set_err(mut err, "session ${i} inflight len > max_inflight")
+            }
+            let inf_logical: u64 = 0
+            for j in 0..b.sessions[i].inflight.len() {
+                let e = b.sessions[i].inflight[j]
+                inf_logical += e.logical
+                if e.pid == 0 {
+                    set_err(mut err, "session ${i} inflight pid 0")
+                }
+                if e.qos != 1 && e.qos != 2 {
+                    set_err(mut err, "session ${i} inflight qos ${e.qos}")
+                }
+                if e.qos == 1 && e.state != INFLIGHT_AWAIT_ACK {
+                    set_err(mut err, "session ${i} qos1 inflight state ${e.state}")
+                }
+                if e.qos == 2 && e.state != INFLIGHT_AWAIT_PUBREC && e.state != INFLIGHT_AWAIT_PUBCOMP {
+                    set_err(mut err, "session ${i} qos2 inflight state ${e.state}")
+                }
+                for k in (j + 1)..b.sessions[i].inflight.len() {
+                    if b.sessions[i].inflight[k].pid == e.pid {
+                        set_err(mut err, "session ${i} duplicate inflight pid ${e.pid}")
+                    }
+                }
+                if e.msg >= b.messages.len() || !b.messages[e.msg].alive {
+                    set_err(mut err, "session ${i} inflight invalid msg ${e.msg}")
+                } else {
+                    let need = publish_qos_frame_len(b.messages[e.msg].topic.len(), b.messages[e.msg].payload.len())
+                    if e.logical != need {
+                        set_err(mut err, "session ${i} inflight logical=${e.logical}, expected ${need}")
+                    }
+                    expected_refs[e.msg] += 1
+                }
+            }
+            stored_calc += inf_logical
+
+            // waiting entries
+            let wait_logical: u64 = 0
+            for j in 0..b.sessions[i].waiting.len() {
+                let w = b.sessions[i].waiting[j]
+                wait_logical += w.logical
+                if w.qos != 1 && w.qos != 2 {
+                    set_err(mut err, "session ${i} waiting qos ${w.qos}")
+                }
+                if w.msg >= b.messages.len() || !b.messages[w.msg].alive {
+                    set_err(mut err, "session ${i} waiting invalid msg ${w.msg}")
+                } else {
+                    let need = publish_qos_frame_len(b.messages[w.msg].topic.len(), b.messages[w.msg].payload.len())
+                    if w.logical != need {
+                        set_err(mut err, "session ${i} waiting logical=${w.logical}, expected ${need}")
+                    }
+                    expected_refs[w.msg] += 1
+                }
+            }
+            if wait_logical != b.sessions[i].waiting_bytes {
+                set_err(mut err, "session ${i} waiting_bytes=${b.sessions[i].waiting_bytes}, computed ${wait_logical}")
+            }
+            stored_calc += b.sessions[i].waiting_bytes
+
+            // inbound qos2 pending entries
+            if b.sessions[i].pending_in.len() > b.limits.max_inflight {
+                set_err(mut err, "session ${i} pending_in len > max_inflight")
+            }
+            let pend_logical: u64 = 0
+            for j in 0..b.sessions[i].pending_in.len() {
+                let p = b.sessions[i].pending_in[j]
+                pend_logical += p.logical
+                if p.pid == 0 {
+                    set_err(mut err, "session ${i} pending_in pid 0")
+                }
+                for k in (j + 1)..b.sessions[i].pending_in.len() {
+                    if b.sessions[i].pending_in[k].pid == p.pid {
+                        set_err(mut err, "session ${i} duplicate pending_in pid ${p.pid}")
+                    }
+                }
+                if p.msg >= b.messages.len() || !b.messages[p.msg].alive {
+                    set_err(mut err, "session ${i} pending_in invalid msg ${p.msg}")
+                } else {
+                    let need = publish_qos_frame_len(b.messages[p.msg].topic.len(), b.messages[p.msg].payload.len())
+                    if p.logical != need {
+                        set_err(mut err, "session ${i} pending_in logical=${p.logical}, expected ${need}")
+                    }
+                    expected_refs[p.msg] += 1
+                }
+            }
+            stored_calc += pend_logical
+
+            // retained replay tasks own refs from pos..len
+            for j in 0..b.sessions[i].replay.len() {
+                if b.sessions[i].replay[j].msgs.len() != b.sessions[i].replay[j].qoses.len() {
+                    set_err(mut err, "session ${i} replay ${j} msgs/qoses mismatch")
+                }
+                let pos = b.sessions[i].replay[j].pos
+                let n = b.sessions[i].replay[j].msgs.len()
+                if pos > n {
+                    set_err(mut err, "session ${i} replay ${j} pos > len")
+                }
+                let k = pos
+                while k < n {
+                    let msg = b.sessions[i].replay[j].msgs[k]
+                    if msg >= b.messages.len() || !b.messages[msg].alive {
+                        set_err(mut err, "session ${i} replay ${j} invalid msg ${msg}")
+                    } else {
+                        expected_refs[msg] += 1
+                    }
+                    if b.sessions[i].replay[j].qoses[k] > 2 {
+                        set_err(mut err, "session ${i} replay ${j} qos > 2")
+                    }
+                    k += 1
+                }
+            }
+        }
+    }
+    if b.live_sessions != live_count {
+        set_err(mut err, "live_sessions=${b.live_sessions}, computed ${live_count}")
+    }
+    if b.offline_sessions != offline_count {
+        set_err(mut err, "offline_sessions=${b.offline_sessions}, computed ${offline_count}")
+    }
+    if b.by_handle.len() != live_count {
+        set_err(mut err, "by_handle len=${b.by_handle.len()}, live sessions=${live_count}")
+    }
+    if b.by_client.len() != client_map_count {
+        set_err(mut err, "by_client len=${b.by_client.len()}, client sessions=${client_map_count}")
+    }
+    if b.live_sessions > b.limits.max_sessions {
+        set_err(mut err, "live_sessions ${b.live_sessions} > max_sessions")
+    }
+    if b.limits.max_offline_sessions > 0 && b.offline_sessions > b.limits.max_offline_sessions {
+        set_err(mut err, "offline_sessions ${b.offline_sessions} > max_offline_sessions")
+    }
+    if b.sub_count > b.limits.max_subscriptions {
+        set_err(mut err, "sub_count ${b.sub_count} > max_subscriptions")
+    }
+
+    let hkeys = b.by_handle.keys_view()
+    for k in 0..hkeys.len() {
+        let h = hkeys[k]
+        if h == 0 {
+            set_err(mut err, "by_handle contains handle 0")
+        } else {
+            match b.by_handle.get_cloned(h) {
+                .Some(sl) => {
+                    if sl >= b.sessions.len() || !b.sessions[sl].alive || b.sessions[sl].handle != h {
+                        set_err(mut err, "by_handle[${h}] points to invalid slot ${sl}")
+                    }
+                },
+                .None => set_err(mut err, "by_handle key ${h} has no value"),
+            }
+        }
+    }
+    let ckeys = b.by_client.keys_view()
+    for k in 0..ckeys.len() {
+        let key = ckeys[k]
+        if key.is_empty() {
+            set_err(mut err, "by_client contains empty client id")
+        } else {
+            match b.by_client.get_cloned_str(key) {
+                .Some(sl) => {
+                    if sl >= b.sessions.len() || !b.sessions[sl].alive || b.sessions[sl].client_id != key {
+                        set_err(mut err, "by_client[${key}] points to invalid slot ${sl}")
+                    }
+                },
+                .None => set_err(mut err, "by_client key ${key} has no value"),
+            }
+        }
+    }
+
+    // ---- session free list ----
+    let dead_slots: u64 = 0
+    for i in 0..b.sessions.len() {
+        if !b.sessions[i].alive {
+            dead_slots += 1
+        }
+    }
+    let slot_seen = zeroes(b.sessions.len())
+    if b.free_slots.len() != dead_slots {
+        set_err(mut err, "free_slots len=${b.free_slots.len()}, dead slots=${dead_slots}")
+    }
+    for k in 0..b.free_slots.len() {
+        let id = b.free_slots[k]
+        if id >= b.sessions.len() {
+            set_err(mut err, "free_slots id ${id} out of range")
+        } else {
+            if b.sessions[id].alive {
+                set_err(mut err, "free_slots contains alive slot ${id}")
+            }
+            if slot_seen[id] != 0 {
+                set_err(mut err, "free_slots duplicate slot ${id}")
+            }
+            slot_seen[id] = 1
+        }
+    }
+    for i in 0..b.sessions.len() {
+        if !b.sessions[i].alive && slot_seen[i] != 1 {
+            set_err(mut err, "dead session slot ${i} missing from free_slots")
+        }
+        if b.sessions[i].alive && slot_seen[i] != 0 {
+            set_err(mut err, "alive session slot ${i} present in free_slots")
+        }
+    }
+
+    // ---- message slab refs and free list ----
+    let dead_msgs: u64 = 0
+    for i in 0..b.messages.len() {
+        if b.messages[i].alive {
+            if b.messages[i].refs == 0 {
+                set_err(mut err, "alive message ${i} has refs 0")
+            }
+            if b.messages[i].refs != expected_refs[i] {
+                set_err(mut err, "message ${i} refs=${b.messages[i].refs}, expected ${expected_refs[i]}")
+            }
+        } else {
+            dead_msgs += 1
+            if b.messages[i].refs != 0 {
+                set_err(mut err, "dead message ${i} has refs ${b.messages[i].refs}")
+            }
+            if expected_refs[i] != 0 {
+                set_err(mut err, "dead message ${i} still referenced ${expected_refs[i]} times")
+            }
+            if !b.messages[i].topic.is_empty() || !b.messages[i].payload.is_empty() {
+                set_err(mut err, "dead message ${i} retains topic/payload")
+            }
+        }
+    }
+    let msg_seen = zeroes(b.messages.len())
+    if b.msg_free.len() != dead_msgs {
+        set_err(mut err, "msg_free len=${b.msg_free.len()}, dead messages=${dead_msgs}")
+    }
+    for k in 0..b.msg_free.len() {
+        let id = b.msg_free[k]
+        if id >= b.messages.len() {
+            set_err(mut err, "msg_free id ${id} out of range")
+        } else {
+            if b.messages[id].alive {
+                set_err(mut err, "msg_free contains alive message ${id}")
+            }
+            if msg_seen[id] != 0 {
+                set_err(mut err, "msg_free duplicate message ${id}")
+            }
+            msg_seen[id] = 1
+        }
+    }
+    for i in 0..b.messages.len() {
+        if !b.messages[i].alive && msg_seen[i] != 1 {
+            set_err(mut err, "dead message ${i} missing from msg_free")
+        }
+        if b.messages[i].alive && msg_seen[i] != 0 {
+            set_err(mut err, "alive message ${i} present in msg_free")
+        }
+    }
+
+    // ---- subscription trie ----
+    if b.sub_nodes.is_empty() || !b.sub_nodes[0].alive {
+        set_err(mut err, "subscription trie root not alive")
+    } else {
+        if b.sub_nodes[0].parent != 0 || !b.sub_nodes[0].edge.is_empty() {
+            set_err(mut err, "subscription trie root parent/edge invalid")
+        }
+        let sub_visited = zeroes(b.sub_nodes.len())
+        let sub_stack: Vec<u64> = Vec.new()
+        sub_stack.push(0)
+        sub_visited[0] = 1
+        let trie_subs: u64 = 0
+        loop {
+            let popped = sub_stack.try_pop()
+            let .Some(cur) = popped else { break }
+            for j in 0..b.sub_nodes[cur].subs.len() {
+                let slot = b.sub_nodes[cur].subs[j].slot
+                let qos = b.sub_nodes[cur].subs[j].qos
+                trie_subs += 1
+                if slot >= b.sessions.len() || !b.sessions[slot].alive {
+                    set_err(mut err, "sub_node ${cur} points to dead slot ${slot}")
+                }
+                if qos > 2 {
+                    set_err(mut err, "sub_node ${cur} has qos ${qos}")
+                }
+            }
+            if cur != 0 && b.sub_nodes[cur].subs.is_empty() && b.sub_nodes[cur].children.len() == 0 {
+                set_err(mut err, "empty sub_node ${cur} not pruned")
+            }
+            let keys = b.sub_nodes[cur].children.keys_view()
+            for k in 0..keys.len() {
+                let key = keys[k].clone()
+                match b.sub_nodes[cur].children.get_cloned_str(key) {
+                    .Some(child) => {
+                        if child >= b.sub_nodes.len() {
+                            set_err(mut err, "sub_node ${cur} child ${key} out of range ${child}")
+                        } else {
+                            if !b.sub_nodes[child].alive {
+                                set_err(mut err, "sub_node ${cur} points to dead child ${child}")
+                            }
+                            if b.sub_nodes[child].parent != cur {
+                                set_err(mut err, "sub_node ${child} parent mismatch")
+                            }
+                            if b.sub_nodes[child].edge != key {
+                                set_err(mut err, "sub_node ${child} edge mismatch")
+                            }
+                            if sub_visited[child] != 0 {
+                                set_err(mut err, "sub trie cycle/shared node ${child}")
+                            } else {
+                                sub_visited[child] = 1
+                                sub_stack.push(child)
+                            }
+                        }
+                    },
+                    .None => set_err(mut err, "sub_node ${cur} key ${key} missing child value"),
+                }
+            }
+        }
+        let sub_dead: u64 = 0
+        for i in 0..b.sub_nodes.len() {
+            if !b.sub_nodes[i].alive {
+                sub_dead += 1
+                if b.sub_nodes[i].parent != 0 || !b.sub_nodes[i].edge.is_empty()
+                    || !b.sub_nodes[i].subs.is_empty() || b.sub_nodes[i].children.len() != 0 {
+                    set_err(mut err, "dead sub_node ${i} retains state")
+                }
+            } else if sub_visited[i] == 0 {
+                set_err(mut err, "alive sub_node ${i} unreachable from root")
+            }
+        }
+        let sub_free_seen = zeroes(b.sub_nodes.len())
+        if b.sub_free.len() != sub_dead {
+            set_err(mut err, "sub_free len=${b.sub_free.len()}, dead sub_nodes=${sub_dead}")
+        }
+        for k in 0..b.sub_free.len() {
+            let id = b.sub_free[k]
+            if id >= b.sub_nodes.len() {
+                set_err(mut err, "sub_free id ${id} out of range")
+            } else {
+                if b.sub_nodes[id].alive {
+                    set_err(mut err, "sub_free contains alive node ${id}")
+                }
+                if sub_free_seen[id] != 0 {
+                    set_err(mut err, "sub_free duplicate node ${id}")
+                }
+                sub_free_seen[id] = 1
+            }
+        }
+        for i in 0..b.sub_nodes.len() {
+            if !b.sub_nodes[i].alive && sub_free_seen[i] != 1 {
+                set_err(mut err, "dead sub_node ${i} missing from sub_free")
+            }
+            if b.sub_nodes[i].alive && sub_free_seen[i] != 0 {
+                set_err(mut err, "alive sub_node ${i} present in sub_free")
+            }
+        }
+        if b.sub_count != trie_subs {
+            set_err(mut err, "sub_count=${b.sub_count}, trie entries=${trie_subs}")
+        }
+        if b.sub_count != filter_total {
+            set_err(mut err, "sub_count=${b.sub_count}, session filters=${filter_total}")
+        }
+        if b.sub_count == 0 && b.sub_nodes[0].children.len() != 0 {
+            set_err(mut err, "empty subscription trie keeps root children")
+        }
+        // Every session filter must appear once in the trie with its grant.
+        for i in 0..b.sessions.len() {
+            if !b.sessions[i].alive {
+                continue
+            }
+            for j in 0..b.sessions[i].filters.len() {
+                let f = b.sessions[i].filters[j].clone()
+                let g: u8 = if j < b.sessions[i].grants.len() { b.sessions[i].grants[j] } else { 0 }
+                let levels = f.split("/")
+                let node: u64 = 0
+                let ok = true
+                for li in 0..levels.len() {
+                    if ok {
+                        match b.sub_nodes[node].children.get_cloned_str(levels[li]) {
+                            .Some(ch) => node = ch,
+                            .None => ok = false,
+                        }
+                    }
+                }
+                if !ok {
+                    set_err(mut err, "session ${i} filter ${f} missing from trie")
+                } else {
+                    let hits: u64 = 0
+                    let qok = true
+                    for s in 0..b.sub_nodes[node].subs.len() {
+                        if b.sub_nodes[node].subs[s].slot == i {
+                            hits += 1
+                            if b.sub_nodes[node].subs[s].qos != g {
+                                qok = false
+                            }
+                        }
+                    }
+                    if hits != 1 {
+                        set_err(mut err, "session ${i} filter ${f} trie hits=${hits}")
+                    }
+                    if !qok {
+                        set_err(mut err, "session ${i} filter ${f} grant mismatch in trie")
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- retained trie and slab ----
+    if b.ret_nodes.is_empty() || !b.ret_nodes[0].alive {
+        set_err(mut err, "retained trie root not alive")
+    } else {
+        if b.ret_nodes[0].parent != 0 || !b.ret_nodes[0].edge.is_empty() {
+            set_err(mut err, "retained trie root parent/edge invalid")
+        }
+        let ret_visited = zeroes(b.ret_nodes.len())
+        let ret_stack: Vec<u64> = Vec.new()
+        ret_stack.push(0)
+        ret_visited[0] = 1
+        let nodes_with_entry: u64 = 0
+        loop {
+            let popped = ret_stack.try_pop()
+            let .Some(cur) = popped else { break }
+            match b.ret_nodes[cur].entry {
+                .Some(id) => {
+                    nodes_with_entry += 1
+                    if id >= b.retained.len() || !b.retained[id].alive {
+                        set_err(mut err, "ret_node ${cur} points to dead retained ${id}")
+                    } else {
+                        let topic = b.retained[id].topic.clone()
+                        let levels = topic.split("/")
+                        let node: u64 = 0
+                        let ok = true
+                        for li in 0..levels.len() {
+                            if ok {
+                                match b.ret_nodes[node].children.get_cloned_str(levels[li]) {
+                                    .Some(ch) => node = ch,
+                                    .None => ok = false,
+                                }
+                            }
+                        }
+                        if !ok || node != cur {
+                            set_err(mut err, "retained ${id} topic ${topic} not at node ${cur}")
+                        }
+                    }
+                },
+                .None => (),
+            }
+            if cur != 0 && b.ret_nodes[cur].entry.is_none() && b.ret_nodes[cur].children.len() == 0 {
+                set_err(mut err, "empty ret_node ${cur} not pruned")
+            }
+            let keys = b.ret_nodes[cur].children.keys_view()
+            for k in 0..keys.len() {
+                let key = keys[k].clone()
+                match b.ret_nodes[cur].children.get_cloned_str(key) {
+                    .Some(child) => {
+                        if child >= b.ret_nodes.len() {
+                            set_err(mut err, "ret_node ${cur} child ${key} out of range ${child}")
+                        } else {
+                            if !b.ret_nodes[child].alive {
+                                set_err(mut err, "ret_node ${cur} points to dead child ${child}")
+                            }
+                            if b.ret_nodes[child].parent != cur {
+                                set_err(mut err, "ret_node ${child} parent mismatch")
+                            }
+                            if b.ret_nodes[child].edge != key {
+                                set_err(mut err, "ret_node ${child} edge mismatch")
+                            }
+                            if ret_visited[child] != 0 {
+                                set_err(mut err, "retained trie cycle/shared node ${child}")
+                            } else {
+                                ret_visited[child] = 1
+                                ret_stack.push(child)
+                            }
+                        }
+                    },
+                    .None => set_err(mut err, "ret_node ${cur} key ${key} missing child value"),
+                }
+            }
+        }
+        let ret_dead_nodes: u64 = 0
+        for i in 0..b.ret_nodes.len() {
+            if !b.ret_nodes[i].alive {
+                ret_dead_nodes += 1
+                if b.ret_nodes[i].parent != 0 || !b.ret_nodes[i].edge.is_empty()
+                    || b.ret_nodes[i].entry.is_some() || b.ret_nodes[i].children.len() != 0 {
+                    set_err(mut err, "dead ret_node ${i} retains state")
+                }
+            } else if ret_visited[i] == 0 {
+                set_err(mut err, "alive ret_node ${i} unreachable from root")
+            }
+        }
+        let ret_free_seen = zeroes(b.ret_nodes.len())
+        if b.ret_free.len() != ret_dead_nodes {
+            set_err(mut err, "ret_free len=${b.ret_free.len()}, dead ret_nodes=${ret_dead_nodes}")
+        }
+        for k in 0..b.ret_free.len() {
+            let id = b.ret_free[k]
+            if id >= b.ret_nodes.len() {
+                set_err(mut err, "ret_free id ${id} out of range")
+            } else {
+                if b.ret_nodes[id].alive {
+                    set_err(mut err, "ret_free contains alive node ${id}")
+                }
+                if ret_free_seen[id] != 0 {
+                    set_err(mut err, "ret_free duplicate node ${id}")
+                }
+                ret_free_seen[id] = 1
+            }
+        }
+        for i in 0..b.ret_nodes.len() {
+            if !b.ret_nodes[i].alive && ret_free_seen[i] != 1 {
+                set_err(mut err, "dead ret_node ${i} missing from ret_free")
+            }
+            if b.ret_nodes[i].alive && ret_free_seen[i] != 0 {
+                set_err(mut err, "alive ret_node ${i} present in ret_free")
+            }
+        }
+        if b.ret_count != nodes_with_entry {
+            set_err(mut err, "ret_count=${b.ret_count}, trie entries=${nodes_with_entry}")
+        }
+    }
+
+    let ret_dead_slots: u64 = 0
+    for i in 0..b.retained.len() {
+        if b.retained[i].alive {
+            ret_alive_count += 1
+            let rb = b.retained[i].topic.len() + b.retained[i].payload.len()
+            ret_bytes_calc += rb
+            ret_stored += rb
+            if b.retained[i].topic.is_empty() {
+                set_err(mut err, "alive retained ${i} has empty topic")
+            }
+            if b.retained[i].seq == 0 {
+                set_err(mut err, "alive retained ${i} has seq 0")
+            }
+            if b.retained[i].qos > 2 {
+                set_err(mut err, "alive retained ${i} has qos ${b.retained[i].qos}")
+            }
+            for k in (i + 1)..b.retained.len() {
+                if b.retained[k].alive && b.retained[k].seq == b.retained[i].seq {
+                    set_err(mut err, "duplicate retained seq ${b.retained[i].seq}")
+                }
+                if b.retained[k].alive && b.retained[k].topic == b.retained[i].topic {
+                    set_err(mut err, "duplicate alive retained topic ${b.retained[i].topic}")
+                }
+            }
+            let topic = b.retained[i].topic.clone()
+            let levels = topic.split("/")
+            let node: u64 = 0
+            let ok = true
+            for li in 0..levels.len() {
+                if ok {
+                    match b.ret_nodes[node].children.get_cloned_str(levels[li]) {
+                        .Some(ch) => node = ch,
+                        .None => ok = false,
+                    }
+                }
+            }
+            if !ok {
+                set_err(mut err, "alive retained ${i} topic ${topic} missing from trie")
+            } else {
+                match b.ret_nodes[node].entry {
+                    .Some(id) => if id != i {
+                        set_err(mut err, "retained ${i} trie points to ${id}")
+                    },
+                    .None => set_err(mut err, "alive retained ${i} has no trie entry"),
+                }
+            }
+        } else {
+            ret_dead_slots += 1
+            if !b.retained[i].topic.is_empty() || !b.retained[i].payload.is_empty()
+                || b.retained[i].seq != 0 || b.retained[i].qos != 0 {
+                set_err(mut err, "dead retained ${i} retains state")
+            }
+        }
+    }
+    if b.ret_count != ret_alive_count {
+        set_err(mut err, "ret_count=${b.ret_count}, alive retained=${ret_alive_count}")
+    }
+    if b.ret_bytes != ret_bytes_calc {
+        set_err(mut err, "ret_bytes=${b.ret_bytes}, computed ${ret_bytes_calc}")
+    }
+    if b.ret_count > b.limits.max_retained {
+        set_err(mut err, "ret_count ${b.ret_count} > max_retained")
+    }
+    if b.ret_bytes > b.limits.max_retained_bytes {
+        set_err(mut err, "ret_bytes ${b.ret_bytes} > max_retained_bytes")
+    }
+    if b.ret_count == 0 && b.ret_nodes.len() > 0 && b.ret_nodes[0].children.len() != 0 {
+        set_err(mut err, "empty retained trie keeps root children")
+    }
+    let ret_slot_seen = zeroes(b.retained.len())
+    if b.ret_slot_free.len() != ret_dead_slots {
+        set_err(mut err, "ret_slot_free len=${b.ret_slot_free.len()}, dead retained=${ret_dead_slots}")
+    }
+    for k in 0..b.ret_slot_free.len() {
+        let id = b.ret_slot_free[k]
+        if id >= b.retained.len() {
+            set_err(mut err, "ret_slot_free id ${id} out of range")
+        } else {
+            if b.retained[id].alive {
+                set_err(mut err, "ret_slot_free contains alive ${id}")
+            }
+            if ret_slot_seen[id] != 0 {
+                set_err(mut err, "ret_slot_free duplicate ${id}")
+            }
+            ret_slot_seen[id] = 1
+        }
+    }
+    for i in 0..b.retained.len() {
+        if !b.retained[i].alive && ret_slot_seen[i] != 1 {
+            set_err(mut err, "dead retained ${i} missing from ret_slot_free")
+        }
+        if b.retained[i].alive && ret_slot_seen[i] != 0 {
+            set_err(mut err, "alive retained ${i} present in ret_slot_free")
+        }
+    }
+
+    // ---- stored bytes exact formula ----
+    stored_calc += ret_stored
+    if stored_calc != b.stored {
+        set_err(mut err, "stored=${b.stored}, computed ${stored_calc}")
+    }
+    if stored_bytes(b) != b.stored {
+        set_err(mut err, "stored_bytes() accessor mismatch")
+    }
+
+    // ---- work queue / dirty handles ----
+    if b.work_head > b.work_queue.len() {
+        set_err(mut err, "work_head ${b.work_head} > work_queue len ${b.work_queue.len()}")
+    }
+    let queued_seen = zeroes(b.sessions.len())
+    let qstart = if b.work_head <= b.work_queue.len() { b.work_head } else { b.work_queue.len() }
+    for j in qstart..b.work_queue.len() {
+        let it = b.work_queue[j]
+        if it.slot >= b.sessions.len() || !b.sessions[it.slot].alive {
+            continue
+        }
+        if b.sessions[it.slot].work_gen != it.gen {
+            continue
+        }
+        if !b.sessions[it.slot].work_queued {
+            set_err(mut err, "work_queue entry slot ${it.slot} gen ${it.gen} not marked queued")
+        }
+        if queued_seen[it.slot] != 0 {
+            set_err(mut err, "duplicate live work_queue entry for slot ${it.slot}")
+        }
+        queued_seen[it.slot] = 1
+    }
+    let any_work = false
+    for i in 0..b.sessions.len() {
+        if b.sessions[i].alive {
+            let hasw = session_has_work(b, b.sessions[i])
+            if hasw {
+                any_work = true
+            }
+            if b.sessions[i].work_queued {
+                if queued_seen[i] != 1 {
+                    set_err(mut err, "session ${i} work_queued without live queue entry")
+                }
+            } else {
+                if queued_seen[i] != 0 {
+                    set_err(mut err, "session ${i} has live queue entry but work_queued false")
+                }
+                if hasw {
+                    set_err(mut err, "session ${i} has work but work_queued false")
+                }
+            }
+        }
+    }
+    if has_work(b) != any_work {
+        set_err(mut err, "has_work disagrees with session_has_work")
+    }
+    for k in 0..b.dirty_handles.len() {
+        if b.dirty_handles[k] == 0 {
+            set_err(mut err, "dirty_handles contains handle 0")
+        }
+    }
+
+    // ---- timers ----
+    let timer_n = b.timers.len()
+    for k in 1..timer_n {
+        let parent = (k - 1) / 2
+        if timer_less(b.timers[k], b.timers[parent]) {
+            set_err(mut err, "timer heap order violated at ${k}/${parent}")
+        }
+    }
+    let active = live_count + offline_count
+    let expected_timers: u64 = 0
+    for i in 0..b.sessions.len() {
+        if !b.sessions[i].alive {
+            continue
+        }
+        if b.sessions[i].offline {
+            expected_timers += 1
+            let due_exp = sat_add(b.sessions[i].offline_since, b.limits.session_expiry_ms)
+            let hits: u64 = 0
+            for k in 0..timer_n {
+                let it = b.timers[k]
+                if it.kind == 2 && it.slot == i && it.token == b.sessions[i].expiry_token
+                    && it.due == due_exp && timer_valid(b, it) {
+                    hits += 1
+                }
+            }
+            if hits != 1 {
+                set_err(mut err, "offline session ${i} has ${hits} valid expiry timers")
+            }
+            if due_exp <= now {
+                set_err(mut err, "offline session ${i} overdue expiry at ${due_exp} <= ${now}")
+            }
+        } else if b.sessions[i].connected && !b.sessions[i].closing {
+            if b.sessions[i].keepalive != 0 {
+                expected_timers += 1
+                if b.sessions[i].timer_token == 0 {
+                    set_err(mut err, "session ${i} keepalive has token 0")
+                }
+                let hits: u64 = 0
+                for k in 0..timer_n {
+                    let it = b.timers[k]
+                    if it.kind == 0 && it.slot == i && it.token == b.sessions[i].timer_token
+                        && timer_valid(b, it) {
+                        hits += 1
+                    }
+                }
+                if hits != 1 {
+                    set_err(mut err, "session ${i} has ${hits} valid keepalive timers")
+                }
+                if keepalive_due(b.sessions[i]) <= now {
+                    set_err(mut err, "session ${i} keepalive overdue")
+                }
+            }
+
+            for j in 0..b.sessions[i].inflight.len() {
+                let e = b.sessions[i].inflight[j]
+                expected_timers += 1
+                let kind: u8 = if e.state == INFLIGHT_AWAIT_ACK {
+                    1
+                } else if e.state == INFLIGHT_AWAIT_PUBREC {
+                    3
+                } else {
+                    4
+                }
+                if e.token == 0 {
+                    set_err(mut err, "session ${i} inflight pid ${e.pid} has timer token 0")
+                }
+                let hits: u64 = 0
+                for k in 0..timer_n {
+                    let it = b.timers[k]
+                    if it.kind == kind && it.slot == i && it.pid == e.pid
+                        && it.token == e.token && it.due == e.due && timer_valid(b, it) {
+                        hits += 1
+                    }
+                }
+                if hits != 1 {
+                    set_err(mut err, "session ${i} inflight pid ${e.pid} state ${e.state} has ${hits} valid timers")
+                }
+                if e.due <= now {
+                    set_err(mut err, "session ${i} inflight pid ${e.pid} overdue due=${e.due} <= ${now}")
+                }
+            }
+        }
+    }
+    let valid_total: u64 = 0
+    let min_due = NO_DEADLINE
+    for k in 0..timer_n {
+        let it = b.timers[k]
+        if it.token == 0 {
+            set_err(mut err, "timer heap token 0 at ${k}")
+        }
+        if it.token > b.next_timer_token {
+            set_err(mut err, "timer token ${it.token} > next_timer_token")
+        }
+        if timer_valid(b, it) {
+            valid_total += 1
+            let eff = if it.kind == 0 {
+                keepalive_due(b.sessions[it.slot])
+            } else {
+                it.due
+            }
+            if eff < min_due {
+                min_due = eff
+            }
+            if eff <= now {
+                set_err(mut err, "valid timer kind ${it.kind} slot ${it.slot} overdue eff=${eff} <= ${now}")
+            }
+        }
+    }
+    if valid_total != expected_timers {
+        set_err(mut err, "valid timer count ${valid_total}, expected ${expected_timers}")
+    }
+    let dl = deadline(mut b)
+    if expected_timers == 0 {
+        if dl != NO_DEADLINE {
+            set_err(mut err, "deadline=${dl} with no valid timers")
+        }
+    } else if dl != min_due {
+        set_err(mut err, "deadline=${dl}, expected earliest ${min_due}")
+    }
+    let threshold = active * 4 + 64
+    let tbound = if valid_total > threshold { valid_total } else { threshold }
+    if b.timers.len() > tbound {
+        set_err(mut err, "timer heap len ${b.timers.len()} > bound ${tbound}")
+    }
+
+    // ---- stats consistency ----
+    let st = stats(b)
+    if st.connections_connected != live_count {
+        set_err(mut err, "stats connections_connected mismatch")
+    }
+    if st.sessions_offline != offline_count {
+        set_err(mut err, "stats sessions_offline mismatch")
+    }
+    if st.subscriptions != b.sub_count {
+        set_err(mut err, "stats subscriptions mismatch")
+    }
+    if st.retained_messages != ret_alive_count {
+        set_err(mut err, "stats retained_messages mismatch")
+    }
+    if st.retained_bytes != ret_bytes_calc {
+        set_err(mut err, "stats retained_bytes mismatch")
+    }
+    if st.stored_bytes != stored_calc {
+        set_err(mut err, "stats stored_bytes mismatch")
+    }
+    err
+}
+
+// ---- harness helpers ----
+
+@derive(Copy)
+priv struct MRng {
+    s: u64,
+}
+
+priv fn MRng.next(mut r: MRng) -> u64 {
+    r.s ^= r.s << 13
+    r.s ^= r.s >> 7
+    r.s ^= r.s << 17
+    r.s
+}
+
+priv struct Model {
+    seed: u64,
+    step: u64,
+    now: u64,
+    ledger: Ledger,
+    trace: std.bytes.Bytes,
+    cov: u64,
+}
+
+priv fn model_new(seed: u64) -> Model {
+    Model {
+        seed: seed,
+        step: 0,
+        now: 0,
+        ledger: ledger_new(),
+        trace: std.bytes.Bytes.new(),
+        cov: 0,
+    }
+}
+
+priv fn model_abort(m: Model, msg: str) {
+    let tr = std.text.from_utf8_lossy(m.trace.view_of())
+    let _ = dbg("MODEL FAIL seed=${m.seed} step=${m.step} msg=${msg}\n${tr}")
+    assert false
+}
+
+priv fn model_check(mut b: Broker, mut m: Model) {
+    let err = invariant_error(mut b, m.now, m.ledger)
+    if !err.is_empty() {
+        let tr = std.text.from_utf8_lossy(m.trace.view_of())
+        let _ = dbg("INVARIANT FAIL seed=${m.seed} step=${m.step} now=${m.now} err=${err}\n${tr}")
+        assert false
+    }
+}
+
+priv fn model_drain_dirty(mut b: Broker, mut m: Model) {
+    let d = take_dirty_handles(mut b)
+    for i in 0..d.len() {
+        if d[i] == 0 {
+            model_abort(m, "take_dirty_handles returned 0")
+        }
+    }
+    if !b.dirty_handles.is_empty() {
+        model_abort(m, "take_dirty_handles did not clear dirty_handles")
+    }
+}
+
+priv fn model_open(mut b: Broker, mut m: Model, h: u64) -> bool {
+    let ok = open(mut b, h, m.now)
+    if ok {
+        ledger_reset(mut m.ledger, h)
+    }
+    model_check(mut b, mut m)
+    ok
+}
+
+priv fn model_receive(mut b: Broker, mut m: Model, h: u64, pkt: std.bytes.Bytes) {
+    receive(mut b, h, pkt.view_of(), m.now)
+    model_check(mut b, mut m)
+}
+
+priv fn model_closed(mut b: Broker, mut m: Model, h: u64) {
+    closed(mut b, h, m.now)
+    ledger_reset(mut m.ledger, h)
+    model_check(mut b, mut m)
+}
+
+priv fn model_tick(mut b: Broker, mut m: Model, delta: u64) {
+    m.now += delta
+    tick(mut b, m.now)
+    model_check(mut b, mut m)
+}
+
+priv fn model_service(mut b: Broker, mut m: Model) {
+    service(mut b, m.now)
+    model_check(mut b, mut m)
+}
+
+priv fn model_take_out(mut b: Broker, mut m: Model, h: u64) -> std.bytes.Bytes {
+    let out = take_out(mut b, h)
+    let (q1, ok) = out_q1_bytes(out.view_of())
+    if !ok {
+        model_abort(m, "take_out emitted malformed server frames")
+    }
+    if h < 8 {
+        // Only handles used by the model carry ledger entries; absent handles return empty.
+        if has(b, h) || h < m.ledger.out.len() {
+            ledger_add(mut m.ledger, h, out.len(), q1)
+        }
+    } else {
+        ledger_add(mut m.ledger, h, out.len(), q1)
+    }
+    model_check(mut b, mut m)
+    out
+}
+
+priv fn model_wrote(mut b: Broker, mut m: Model, h: u64, n: u64) {
+    if has(b, h) {
+        wrote(mut b, h, n, m.now)
+        ledger_pay(mut m.ledger, h, n)
+    } else {
+        wrote(mut b, h, n, m.now)
+    }
+    model_check(mut b, mut m)
+}
+
+// ---- packet builders for the model ----
+
+priv fn md_connect_pkt(id: str, clean: bool, ka: u16, has_will: bool, wqos: u8, wrestain: bool, wtopic: str, wpayload: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let flags: u8 = if clean { 2 } else { 0 }
+    let will_flags: u8 = if has_will { 0x04 | ((wqos & 3) << 3) | if wrestain { 0x20 } else { 0 } } else { 0 }
+    let rem: u64 = 10 + 2 + id.len() + if has_will { 2 + wtopic.len() + 2 + wpayload.len() } else { 0 }
+    out.push_byte(0x10)
+    push_remaining(mut out, rem)
+    out.push_u16_be(4)
+    out.push_str("MQTT")
+    out.push_byte(4)
+    out.push_byte(flags | will_flags)
+    out.push_u16_be(ka)
+    out.push_u16_be(id.len().to_u16())
+    out.push_str(id)
+    if has_will {
+        out.push_u16_be(wtopic.len().to_u16())
+        out.push_str(wtopic)
+        out.push_u16_be(wpayload.len().to_u16())
+        out.push_str(wpayload)
+    }
+    out
+}
+
+priv fn md_publish_pkt(topic: str, payload: str, qos: u8, retain: bool, dup: bool, pid: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let h: u8 = 0x30 | ((qos & 3) << 1) | if retain { 1 } else { 0 } | if dup && qos > 0 { 8 } else { 0 }
+    let rem: u64 = 2 + topic.len() + payload.len() + if qos > 0 { 2 } else { 0 }
+    out.push_byte(h)
+    push_remaining(mut out, rem)
+    out.push_u16_be(topic.len().to_u16())
+    out.push_str(topic)
+    if qos > 0 {
+        out.push_u16_be(pid)
+    }
+    out.push_str(payload)
+    out
+}
+
+priv fn md_subscribe_pkt(pkid: u16, filter: str, qos: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x82)
+    push_remaining(mut out, 2 + 2 + filter.len() + 1)
+    out.push_u16_be(pkid)
+    out.push_u16_be(filter.len().to_u16())
+    out.push_str(filter)
+    out.push_byte(qos)
+    out
+}
+
+priv fn md_unsubscribe_pkt(pkid: u16, filter: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0xA2)
+    push_remaining(mut out, 2 + 2 + filter.len())
+    out.push_u16_be(pkid)
+    out.push_u16_be(filter.len().to_u16())
+    out.push_str(filter)
+    out
+}
+
+test "model invariant checker catches direct state corruption" {
+    let b = Broker.new(Limits.standard(), test_seed())
+    let m = model_new(9)
+    m_open(mut b, mut m, 1)
+    m_send(mut b, mut m, 1, md_connect_pkt("c1", true, 0, false, 0, false, "", ""))
+    let _ = take_frames(mut b, mut m, 1)
+    m_send(mut b, mut m, 1, md_subscribe_pkt(1, "a/#", 2))
+    let _ = take_frames(mut b, mut m, 1)
+    m_open(mut b, mut m, 2)
+    m_send(mut b, mut m, 2, md_connect_pkt("c2", true, 0, false, 0, false, "", ""))
+    let _ = take_frames(mut b, mut m, 2)
+    m_send(mut b, mut m, 2, md_publish_pkt("a/x", "v", 2, true, false, 1))
+    let _ = take_frames(mut b, mut m, 2)
+    m_send(mut b, mut m, 2, md_ack_pkt(2, 1))
+    let _ = take_frames(mut b, mut m, 2)
+    let _ = take_frames(mut b, mut m, 1)
+    let l = m.ledger
+    assert invariant_error(mut b, m.now, l).is_empty()
+    assert b.messages.len() > 0 && b.ret_count == 1 && b.sub_count == 1
+    assert b.timers.len() > 0
+
+    let keep = stored_bytes(b)
+    b.stored += 1
+    assert !invariant_error(mut b, m.now, l).is_empty()
+    b.stored = keep
+
+    b.sessions[0].outbox_len += 1
+    assert !invariant_error(mut b, m.now, l).is_empty()
+    b.sessions[0].outbox_len -= 1
+
+    b.sessions[0].waiting_bytes += 1
+    assert !invariant_error(mut b, m.now, l).is_empty()
+    b.sessions[0].waiting_bytes -= 1
+
+    b.messages[0].refs += 1
+    assert !invariant_error(mut b, m.now, l).is_empty()
+    b.messages[0].refs -= 1
+
+    b.msg_free.push(0)
+    assert !invariant_error(mut b, m.now, l).is_empty()
+    let _ = b.msg_free.try_pop()
+
+    b.ret_count += 1
+    assert !invariant_error(mut b, m.now, l).is_empty()
+    b.ret_count -= 1
+
+    b.ret_bytes += 1
+    assert !invariant_error(mut b, m.now, l).is_empty()
+    b.ret_bytes -= 1
+
+    b.retained[0].qos = 3
+    assert !invariant_error(mut b, m.now, l).is_empty()
+    b.retained[0].qos = 2
+
+    b.sub_count += 1
+    assert !invariant_error(mut b, m.now, l).is_empty()
+    b.sub_count -= 1
+
+    b.free_slots.push(0)
+    assert !invariant_error(mut b, m.now, l).is_empty()
+    let _ = b.free_slots.try_pop()
+
+    let _ = b.by_client.remove("c1")
+    assert !invariant_error(mut b, m.now, l).is_empty()
+    let c1slot = find_slot(b, 1) ?? 0
+    b.by_client.insert("c1", c1slot)
+
+    let _ = b.by_handle.remove(1)
+    assert !invariant_error(mut b, m.now, l).is_empty()
+    b.by_handle.insert(1, c1slot)
+
+    b.sessions[c1slot].inflight[0].due += 1
+    assert !invariant_error(mut b, m.now, l).is_empty()
+    b.sessions[c1slot].inflight[0].due -= 1
+
+    b.work_queue.push(WorkItem { slot: c1slot, gen: b.sessions[c1slot].work_gen })
+    assert !invariant_error(mut b, m.now, l).is_empty()
+    let _ = b.work_queue.try_pop()
+
+    b.sessions[c1slot].handle = 99
+    assert !invariant_error(mut b, m.now, l).is_empty()
+    b.sessions[c1slot].handle = 1
+}
+
+// ---- low-level logged actions (one kernel call each) ----
+
+priv fn model_log(mut m: Model, s: str) {
+    m.trace.push_str(s)
+    m.trace.push_byte(10)
+}
+
+priv fn act_open(mut b: Broker, mut m: Model, h: u64) -> bool {
+    let ok = open(mut b, h, m.now)
+    if ok {
+        ledger_reset(mut m.ledger, h)
+    }
+    ok
+}
+
+priv fn act_receive(mut b: Broker, mut m: Model, h: u64, pkt: std.bytes.Bytes) {
+    receive(mut b, h, pkt.view_of(), m.now)
+}
+
+priv fn act_closed(mut b: Broker, mut m: Model, h: u64) {
+    closed(mut b, h, m.now)
+    ledger_reset(mut m.ledger, h)
+}
+
+priv fn act_tick(mut b: Broker, mut m: Model, delta: u64) {
+    m.now += delta
+    tick(mut b, m.now)
+}
+
+priv fn act_service(mut b: Broker, mut m: Model) {
+    service(mut b, m.now)
+}
+
+priv fn act_take_out(mut b: Broker, mut m: Model, h: u64) {
+    let out = take_out(mut b, h)
+    let (q1, ok) = out_q1_bytes(out.view_of())
+    if !ok {
+        model_abort(m, "take_out emitted malformed server frames")
+    }
+    ledger_add(mut m.ledger, h, out.len(), q1)
+}
+
+priv fn act_wrote(mut b: Broker, mut m: Model, h: u64, n: u64) {
+    if has(b, h) {
+        wrote(mut b, h, n, m.now)
+        ledger_pay(mut m.ledger, h, n)
+    } else {
+        wrote(mut b, h, n, m.now)
+    }
+}
+
+priv fn md_ack_pkt(typ: u8, pid: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let h: u8 = if typ == 0 { 0x40 } else if typ == 1 { 0x50 } else if typ == 2 { 0x62 } else { 0x70 }
+    out.push_byte(h)
+    out.push_byte(2)
+    out.push_u16_be(pid)
+    out
+}
+
+priv fn md_ping_pkt() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0xC0)
+    out.push_byte(0)
+    out
+}
+
+priv fn md_disconnect_pkt() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0xE0)
+    out.push_byte(0)
+    out
+}
+
+// ---- complete state digest (128-bit, deterministic) ----
+
+@derive(Copy)
+priv struct Hasher {
+    h1: u64,
+    h2: u64,
+}
+
+priv fn hasher_new() -> Hasher {
+    Hasher { h1: 0xCBF29CE484222325, h2: 0x84222325CBF29CE4 }
+}
+
+priv fn hash_step(mut h: Hasher, x: u64) {
+    h.h1 ^= x
+    h.h1 = h.h1.wrapping_mul(0x100000001B3)
+    let y = x.wrapping_add(0x9E3779B97F4A7C15)
+    h.h2 ^= y
+    h.h2 = h.h2.wrapping_mul(0x9E3779B185EBCA87)
+    h.h2 ^= h.h2 >> 29
+}
+
+priv fn hash_bool(mut h: Hasher, v: bool) {
+    hash_step(mut h, if v { 1 } else { 0 })
+}
+
+priv fn hash_str(mut h: Hasher, s: str) {
+    hash_step(mut h, s.len())
+    for i in 0..s.len() {
+        hash_step(mut h, s.byte(i).to_u64())
+    }
+}
+
+priv fn hash_bytes(mut h: Hasher, data: [u8]) {
+    hash_step(mut h, data.len())
+    for i in 0..data.len() {
+        hash_step(mut h, data[i].to_u64())
+    }
+}
+
+priv fn hash_children(mut h: Hasher, m: std.SecureMap<str, u64>) {
+    hash_step(mut h, m.len())
+    let keys = m.keys_view()
+    for k in 0..keys.len() {
+        let key = keys[k].clone()
+        hash_str(mut h, key)
+        match m.get_cloned_str(key) {
+            .Some(v) => hash_step(mut h, v),
+            .None => hash_step(mut h, NO_DEADLINE),
+        }
+    }
+}
+
+priv fn state_digest(b: Broker, m: Model) -> (u64, u64) {
+    let h = hasher_new()
+    hash_step(mut h, m.now)
+    hash_step(mut h, m.ledger.out.len())
+    for i in 0..m.ledger.out.len() {
+        hash_step(mut h, m.ledger.out[i])
+        hash_step(mut h, m.ledger.q1[i])
+    }
+    hash_step(mut h, b.stored)
+    hash_step(mut h, b.live_sessions)
+    hash_step(mut h, b.offline_sessions)
+    hash_step(mut h, b.next_offline_seq)
+    hash_step(mut h, b.next_id)
+    hash_step(mut h, b.sub_count)
+    hash_step(mut h, b.ret_count)
+    hash_step(mut h, b.ret_bytes)
+    hash_step(mut h, b.ret_next_seq)
+    hash_step(mut h, b.next_timer_token)
+    hash_step(mut h, b.work_head)
+    hash_step(mut h, b.next_work_gen)
+    hash_step(mut h, b.connections_total)
+    hash_step(mut h, b.messages_received_total)
+    hash_step(mut h, b.messages_sent_total)
+
+    let hkeys = b.by_handle.keys_view()
+    hash_step(mut h, hkeys.len())
+    for k in 0..hkeys.len() {
+        hash_step(mut h, hkeys[k])
+        match b.by_handle.get_cloned(hkeys[k]) {
+            .Some(v) => hash_step(mut h, v),
+            .None => hash_step(mut h, NO_DEADLINE),
+        }
+    }
+    let ckeys = b.by_client.keys_view()
+    hash_step(mut h, ckeys.len())
+    for k in 0..ckeys.len() {
+        let key = ckeys[k].clone()
+        hash_str(mut h, key)
+        match b.by_client.get_cloned_str(key) {
+            .Some(v) => hash_step(mut h, v),
+            .None => hash_step(mut h, NO_DEADLINE),
+        }
+    }
+    for i in 0..b.free_slots.len() {
+        hash_step(mut h, b.free_slots[i])
+    }
+    for i in 0..b.sessions.len() {
+        hash_bool(mut h, b.sessions[i].alive)
+        hash_step(mut h, b.sessions[i].handle)
+        hash_str(mut h, b.sessions[i].client_id)
+        hash_str(mut h, b.sessions[i].owner)
+        hash_bool(mut h, b.sessions[i].persistent)
+        hash_bool(mut h, b.sessions[i].offline)
+        hash_step(mut h, b.sessions[i].offline_since)
+        hash_step(mut h, b.sessions[i].offline_seq)
+        hash_step(mut h, b.sessions[i].expiry_token)
+        hash_bool(mut h, b.sessions[i].connected)
+        match b.sessions[i].will {
+            .Some(w) => {
+                hash_step(mut h, 1)
+                hash_str(mut h, w.topic)
+                hash_bytes(mut h, w.payload.view_of())
+                hash_bool(mut h, w.retain)
+                hash_step(mut h, w.qos.to_u64())
+            },
+            .None => hash_step(mut h, 0),
+        }
+        hash_step(mut h, b.sessions[i].filters.len())
+        for j in 0..b.sessions[i].filters.len() {
+            hash_str(mut h, b.sessions[i].filters[j])
+        }
+        for j in 0..b.sessions[i].grants.len() {
+            hash_step(mut h, b.sessions[i].grants[j].to_u64())
+        }
+        hash_bytes(mut h, b.sessions[i].inbox.view_of())
+        hash_step(mut h, b.sessions[i].outbox.len())
+        for j in 0..b.sessions[i].outbox.len() {
+            match b.sessions[i].outbox[j] {
+                .Control { bytes } => {
+                    hash_step(mut h, 1)
+                    hash_bytes(mut h, bytes.view_of())
+                },
+                .Publish { msg, retain } => {
+                    hash_step(mut h, 2)
+                    hash_step(mut h, msg)
+                    hash_bool(mut h, retain)
+                },
+                .Qos { msg, retain, pid, dup, qos } => {
+                    hash_step(mut h, 3)
+                    hash_step(mut h, msg)
+                    hash_bool(mut h, retain)
+                    hash_step(mut h, pid.to_u64())
+                    hash_bool(mut h, dup)
+                    hash_step(mut h, qos.to_u64())
+                },
+            }
+        }
+        hash_step(mut h, b.sessions[i].outbox_len)
+        hash_step(mut h, b.sessions[i].outbox_qos1)
+        hash_step(mut h, b.sessions[i].inflight_out)
+        hash_step(mut h, b.sessions[i].inflight_qos1)
+        hash_step(mut h, b.sessions[i].inflight.len())
+        for j in 0..b.sessions[i].inflight.len() {
+            let e = b.sessions[i].inflight[j]
+            hash_step(mut h, e.pid.to_u64())
+            hash_step(mut h, e.msg)
+            hash_bool(mut h, e.retain)
+            hash_step(mut h, e.logical)
+            hash_step(mut h, e.due)
+            hash_step(mut h, e.token)
+            hash_step(mut h, e.qos.to_u64())
+            hash_step(mut h, e.state.to_u64())
+        }
+        hash_step(mut h, b.sessions[i].waiting.len())
+        for j in 0..b.sessions[i].waiting.len() {
+            let w = b.sessions[i].waiting[j]
+            hash_step(mut h, w.msg)
+            hash_bool(mut h, w.retain)
+            hash_step(mut h, w.logical)
+            hash_step(mut h, w.qos.to_u64())
+        }
+        hash_step(mut h, b.sessions[i].pending_in.len())
+        for j in 0..b.sessions[i].pending_in.len() {
+            let p = b.sessions[i].pending_in[j]
+            hash_step(mut h, p.pid.to_u64())
+            hash_step(mut h, p.msg)
+            hash_bool(mut h, p.retain)
+            hash_step(mut h, p.logical)
+        }
+        hash_step(mut h, b.sessions[i].waiting_bytes)
+        hash_step(mut h, b.sessions[i].replay.len())
+        for j in 0..b.sessions[i].replay.len() {
+            hash_str(mut h, b.sessions[i].replay[j].filter)
+            hash_step(mut h, b.sessions[i].replay[j].granted.to_u64())
+            hash_step(mut h, b.sessions[i].replay[j].msgs.len())
+            for k in 0..b.sessions[i].replay[j].msgs.len() {
+                hash_step(mut h, b.sessions[i].replay[j].msgs[k])
+                hash_step(mut h, b.sessions[i].replay[j].qoses[k].to_u64())
+            }
+            hash_step(mut h, b.sessions[i].replay[j].pos)
+        }
+        hash_bool(mut h, b.sessions[i].backpressured)
+        hash_step(mut h, b.sessions[i].keepalive.to_u64())
+        hash_step(mut h, b.sessions[i].last_packet_at)
+        hash_bool(mut h, b.sessions[i].closing)
+        hash_step(mut h, b.sessions[i].close_reason.to_u64())
+        hash_step(mut h, b.sessions[i].timer_token)
+        hash_step(mut h, b.sessions[i].next_pid.to_u64())
+        hash_bool(mut h, b.sessions[i].work_queued)
+        hash_step(mut h, b.sessions[i].work_gen)
+    }
+    hash_step(mut h, b.retained.len())
+    for i in 0..b.retained.len() {
+        hash_bool(mut h, b.retained[i].alive)
+        hash_step(mut h, b.retained[i].seq)
+        hash_str(mut h, b.retained[i].topic)
+        hash_bytes(mut h, b.retained[i].payload.view_of())
+        hash_step(mut h, b.retained[i].qos.to_u64())
+    }
+    hash_step(mut h, b.sub_nodes.len())
+    for i in 0..b.sub_nodes.len() {
+        hash_bool(mut h, b.sub_nodes[i].alive)
+        hash_children(mut h, b.sub_nodes[i].children)
+        hash_step(mut h, b.sub_nodes[i].subs.len())
+        for j in 0..b.sub_nodes[i].subs.len() {
+            hash_step(mut h, b.sub_nodes[i].subs[j].slot)
+            hash_step(mut h, b.sub_nodes[i].subs[j].qos.to_u64())
+        }
+        hash_step(mut h, b.sub_nodes[i].parent)
+        hash_str(mut h, b.sub_nodes[i].edge)
+    }
+    for i in 0..b.sub_free.len() {
+        hash_step(mut h, b.sub_free[i])
+    }
+    hash_step(mut h, b.ret_nodes.len())
+    for i in 0..b.ret_nodes.len() {
+        hash_bool(mut h, b.ret_nodes[i].alive)
+        hash_children(mut h, b.ret_nodes[i].children)
+        match b.ret_nodes[i].entry {
+            .Some(v) => {
+                hash_step(mut h, 1)
+                hash_step(mut h, v)
+            },
+            .None => hash_step(mut h, 0),
+        }
+        hash_step(mut h, b.ret_nodes[i].parent)
+        hash_str(mut h, b.ret_nodes[i].edge)
+    }
+    for i in 0..b.ret_free.len() {
+        hash_step(mut h, b.ret_free[i])
+    }
+    for i in 0..b.ret_slot_free.len() {
+        hash_step(mut h, b.ret_slot_free[i])
+    }
+    hash_step(mut h, b.messages.len())
+    for i in 0..b.messages.len() {
+        hash_bool(mut h, b.messages[i].alive)
+        hash_step(mut h, b.messages[i].refs)
+        hash_str(mut h, b.messages[i].topic)
+        hash_bytes(mut h, b.messages[i].payload.view_of())
+    }
+    for i in 0..b.msg_free.len() {
+        hash_step(mut h, b.msg_free[i])
+    }
+    hash_step(mut h, b.timers.len())
+    for i in 0..b.timers.len() {
+        hash_step(mut h, b.timers[i].due)
+        hash_step(mut h, b.timers[i].slot)
+        hash_step(mut h, b.timers[i].kind.to_u64())
+        hash_step(mut h, b.timers[i].pid.to_u64())
+        hash_step(mut h, b.timers[i].token)
+    }
+    hash_step(mut h, b.work_queue.len())
+    for i in 0..b.work_queue.len() {
+        hash_step(mut h, b.work_queue[i].slot)
+        hash_step(mut h, b.work_queue[i].gen)
+    }
+    hash_step(mut h, b.dirty_handles.len())
+    for i in 0..b.dirty_handles.len() {
+        hash_step(mut h, b.dirty_handles[i])
+    }
+    hash_step(mut h, b.events.len())
+    for i in 0..b.events.len() {
+        hash_step(mut h, b.events[i].level.to_u64())
+        hash_str(mut h, b.events[i].name)
+        hash_str(mut h, b.events[i].fields)
+    }
+    (h.h1, h.h2)
+}
+
+// ---- deterministic random walk ----
+
+priv fn pick_alive(b: Broker, mut r: MRng) -> u64 {
+    let start = 1 + r.next() % 3
+    let off: u64 = 0
+    while off < 3 {
+        let h = 1 + ((start - 1 + off) % 3)
+        if has(b, h) {
+            return h
+        }
+        off += 1
+    }
+    0
+}
+
+priv fn model_random_step(mut b: Broker, mut m: Model, mut r: MRng) {
+    let op = r.next() % 19
+    m.step += 1
+    m.cov = m.cov | (1 << op)
+    let filters: Vec<str> = ["a/#", "a/b", "a/+", "#", "x/y", "$$SYS/#"]
+    let topics: Vec<str> = ["a", "a/b", "a/x", "x/y", "$$SYS/1"]
+    let payloads: Vec<str> = ["", "p", "zz"]
+    let ids: Vec<str> = ["c1", "c2", "c3"]
+    let wills: Vec<str> = ["w/a", "a/b", "x/y"]
+    if op == 0 {
+        let h = 1 + r.next() % 3
+        model_log(mut m, "open h=${h}")
+        let _ = act_open(mut b, mut m, h)
+    } else if op == 1 {
+        let h = pick_alive(b, mut r)
+        if h == 0 {
+            let hh = 1 + r.next() % 3
+            model_log(mut m, "open-fallback h=${hh}")
+            let _ = act_open(mut b, mut m, hh)
+        } else {
+            let id = ids[r.next() % ids.len()]
+            let clean = r.next() % 2 == 0
+            let ka: u16 = if r.next() % 3 == 0 { 0 } else { 1 }
+            let has_will = r.next() % 2 == 0
+            let wq = (r.next() % 3).to_u8()
+            let wr = r.next() % 2 == 0
+            let wt = wills[r.next() % wills.len()]
+            let wp = if r.next() % 3 == 0 { "" } else { "bye" }
+            model_log(mut m, "connect h=${h} id=${id} clean=${clean} ka=${ka} will=${has_will}/${wq}/${wr} wt=${wt} wp=${wp}")
+            act_receive(mut b, mut m, h, md_connect_pkt(id, clean, ka, has_will, wq, wr, wt, wp))
+        }
+    } else if op == 2 {
+        let h = pick_alive(b, mut r)
+        if h == 0 {
+            let hh = 1 + r.next() % 3
+            model_log(mut m, "open-fallback h=${hh}")
+            let _ = act_open(mut b, mut m, hh)
+        } else {
+            let f = filters[r.next() % filters.len()]
+            let q = (r.next() % 3).to_u8()
+            let pid = (1 + r.next() % 3).to_u16()
+            model_log(mut m, "subscribe h=${h} f=${f} q=${q} pid=${pid}")
+            act_receive(mut b, mut m, h, md_subscribe_pkt(pid, f, q))
+        }
+    } else if op == 3 {
+        let h = pick_alive(b, mut r)
+        if h == 0 {
+            let hh = 1 + r.next() % 3
+            let _ = act_open(mut b, mut m, hh)
+        } else {
+            let f = filters[r.next() % filters.len()]
+            let pid = (1 + r.next() % 3).to_u16()
+            model_log(mut m, "unsubscribe h=${h} f=${f} pid=${pid}")
+            act_receive(mut b, mut m, h, md_unsubscribe_pkt(pid, f))
+        }
+    } else if op >= 4 && op <= 6 {
+        let h = pick_alive(b, mut r)
+        if h == 0 {
+            let hh = 1 + r.next() % 3
+            let _ = act_open(mut b, mut m, hh)
+        } else {
+            let q = (op - 4).to_u8()
+            let t = topics[r.next() % topics.len()]
+            let pl = payloads[r.next() % payloads.len()]
+            let retain = r.next() % 2 == 0
+            let dup = r.next() % 2 == 0
+            let pid = (1 + r.next() % 5).to_u16()
+            model_log(mut m, "publish h=${h} t=${t} p=${pl} q=${q} r=${retain} dup=${dup} pid=${pid}")
+            act_receive(mut b, mut m, h, md_publish_pkt(t, pl, q, retain, dup, pid))
+        }
+    } else if op >= 7 && op <= 10 {
+        let h = pick_alive(b, mut r)
+        if h == 0 {
+            let hh = 1 + r.next() % 3
+            let _ = act_open(mut b, mut m, hh)
+        } else {
+            let pid = (1 + r.next() % 5).to_u16()
+            let typ = (op - 7).to_u8()
+            model_log(mut m, "ack h=${h} typ=${typ} pid=${pid}")
+            act_receive(mut b, mut m, h, md_ack_pkt(typ, pid))
+        }
+    } else if op == 11 {
+        let h = pick_alive(b, mut r)
+        if h == 0 {
+            let hh = 1 + r.next() % 3
+            let _ = act_open(mut b, mut m, hh)
+        } else {
+            model_log(mut m, "pingreq h=${h}")
+            act_receive(mut b, mut m, h, md_ping_pkt())
+        }
+    } else if op == 12 {
+        let h = pick_alive(b, mut r)
+        if h == 0 {
+            let hh = 1 + r.next() % 3
+            let _ = act_open(mut b, mut m, hh)
+        } else {
+            model_log(mut m, "disconnect h=${h}")
+            act_receive(mut b, mut m, h, md_disconnect_pkt())
+        }
+    } else if op == 13 {
+        let h = 1 + r.next() % 3
+        model_log(mut m, "closed h=${h}")
+        act_closed(mut b, mut m, h)
+    } else if op == 14 {
+        let deltas: Vec<u64> = [1, 2, 5, 10, 20, 40, 100, 250]
+        let d = deltas[r.next() % deltas.len()]
+        model_log(mut m, "tick-small d=${d}")
+        act_tick(mut b, mut m, d)
+    } else if op == 15 {
+        let deltas: Vec<u64> = [300, 500, 1500, 1600, 3000, 10000, 1000000]
+        let d = deltas[r.next() % deltas.len()]
+        model_log(mut m, "tick-big d=${d}")
+        act_tick(mut b, mut m, d)
+    } else if op == 16 {
+        let h = pick_alive(b, mut r)
+        if h == 0 {
+            h = 1 + r.next() % 3
+        }
+        model_log(mut m, "take_out h=${h}")
+        act_take_out(mut b, mut m, h)
+    } else if op == 17 {
+        let h = pick_alive(b, mut r)
+        if h == 0 {
+            h = 1 + r.next() % 3
+        }
+        let pending: u64 = if h < m.ledger.out.len() { m.ledger.out[h] } else { 0 }
+        let n = if pending == 0 {
+            0
+        } else if r.next() % 3 == 0 {
+            pending
+        } else {
+            r.next() % (pending + 1)
+        }
+        model_log(mut m, "wrote h=${h} n=${n} pending=${pending}")
+        act_wrote(mut b, mut m, h, n)
+    } else {
+        model_log(mut m, "service")
+        act_service(mut b, mut m)
+    }
+    model_drain_dirty(mut b, mut m)
+    model_check(mut b, mut m)
+}
+
+// ---- concrete exhaustive alphabet ----
+
+priv fn exec_concrete(mut b: Broker, mut m: Model, aid: u64) {
+    m.step += 1
+    if aid == 0 {
+        let _ = act_open(mut b, mut m, 1)
+    } else if aid == 1 {
+        let _ = act_open(mut b, mut m, 2)
+    } else if aid == 2 {
+        act_receive(mut b, mut m, 1, md_connect_pkt("c1", false, 0, false, 0, false, "", ""))
+    } else if aid == 3 {
+        act_receive(mut b, mut m, 2, md_connect_pkt("c2", true, 0, false, 0, false, "", ""))
+    } else if aid == 4 {
+        act_receive(mut b, mut m, 2, md_connect_pkt("c1", false, 1, true, 1, false, "a/b", "bye"))
+    } else if aid == 5 {
+        act_receive(mut b, mut m, 1, md_subscribe_pkt(1, "a/#", 2))
+    } else if aid == 6 {
+        act_receive(mut b, mut m, 2, md_subscribe_pkt(1, "a/+", 1))
+    } else if aid == 7 {
+        act_receive(mut b, mut m, 1, md_publish_pkt("a/b", "x", 2, true, false, 1))
+    } else if aid == 8 {
+        act_receive(mut b, mut m, 2, md_publish_pkt("a/b", "", 2, false, false, 2))
+    } else if aid == 9 {
+        act_receive(mut b, mut m, 1, md_ack_pkt(2, 1))
+    } else if aid == 10 {
+        act_receive(mut b, mut m, 1, md_ack_pkt(1, 1))
+    } else if aid == 11 {
+        act_receive(mut b, mut m, 1, md_ack_pkt(3, 1))
+    } else if aid == 12 {
+        act_receive(mut b, mut m, 2, md_ack_pkt(0, 1))
+    } else if aid == 13 {
+        act_tick(mut b, mut m, 1600)
+    } else if aid == 14 {
+        act_take_out(mut b, mut m, 1)
+        let pending: u64 = if m.ledger.out.len() > 1 { m.ledger.out[1] } else { 0 }
+        act_wrote(mut b, mut m, 1, pending)
+    } else if aid == 15 {
+        act_take_out(mut b, mut m, 2)
+        let pending: u64 = if m.ledger.out.len() > 2 { m.ledger.out[2] } else { 0 }
+        act_wrote(mut b, mut m, 2, pending)
+    } else if aid == 16 {
+        act_closed(mut b, mut m, 1)
+    } else if aid == 17 {
+        act_receive(mut b, mut m, 1, md_disconnect_pkt())
+    } else if aid == 18 {
+        act_service(mut b, mut m)
+    } else if aid == 19 {
+        act_receive(mut b, mut m, 1, md_unsubscribe_pkt(2, "a/#"))
+    } else if aid == 20 {
+        act_receive(mut b, mut m, 1, md_ping_pkt())
+    }
+}
+
+priv fn exhaustive_check(limits: Limits, seed: [u8; 16], depth: u64, alpha: u64, label: str) -> u64 {
+    let seen = std.Map.new<u64, u64>()
+    let rb0 = Broker.new(limits, seed)
+    let rm0 = model_new(0)
+    model_log(mut rm0, "init")
+    model_check(mut rb0, mut rm0)
+    let init_dig = state_digest(rb0, rm0)
+    seen.insert(init_dig.0, init_dig.1)
+    let total: u64 = 1
+    let frontier: Vec<u64> = Vec.new()
+    frontier.push(0)
+    let d: u64 = 0
+    while d < depth {
+        let next: Vec<u64> = Vec.new()
+        for pi in 0..frontier.len() {
+            let code = frontier[pi]
+            for aid in 0..alpha {
+                let ncode = code | (aid << (d * 6))
+                let rb = Broker.new(limits, seed)
+                let rm = model_new(0)
+                let j: u64 = 0
+                while j <= d {
+                    let a = (ncode >> (j * 6)) & 63
+                    rm.step = j + 1
+                    rm.trace.push_str("A${a} ")
+                    exec_concrete(mut rb, mut rm, a)
+                    model_drain_dirty(mut rb, mut rm)
+                    j += 1
+                }
+                let dig = state_digest(rb, rm)
+                let prev = seen.get_cloned(dig.0)
+                let fresh = true
+                match prev {
+                    .Some(v) => if v == dig.1 {
+                        fresh = false
+                    },
+                    .None => (),
+                }
+                if fresh {
+                    seen.insert(dig.0, dig.1)
+                    model_check(mut rb, mut rm)
+                    next.push(ncode)
+                    total += 1
+                }
+            }
+        }
+        frontier = next
+        d += 1
+    }
+    let _ = label
+    total
+}
+
+priv fn limits_a() -> Limits {
+    Limits {
+        max_packet: 128,
+        max_outbox: 80,
+        max_inbox: 256,
+        max_sessions: 2,
+        max_subscriptions: 2,
+        max_retained: 2,
+        max_retained_bytes: 24,
+        max_stored_bytes: 160,
+        max_inflight: 1,
+        retry_ms: 20,
+        max_queued_bytes: 32,
+        session_expiry_ms: 300,
+        max_offline_sessions: 1,
+        ..Limits.standard()
+    }
+}
+
+priv fn limits_b() -> Limits {
+    Limits {
+        max_packet: 128,
+        max_outbox: 96,
+        max_inbox: 256,
+        max_sessions: 3,
+        max_subscriptions: 3,
+        max_retained: 3,
+        max_retained_bytes: 32,
+        max_stored_bytes: 220,
+        max_inflight: 2,
+        retry_ms: 40,
+        max_queued_bytes: 48,
+        session_expiry_ms: 500,
+        max_offline_sessions: 2,
+        ..Limits.standard()
+    }
+}
+
+priv fn random_walk(limits: Limits, seed: [u8; 16], steps: u64, rseed: u64) -> Model {
+    let b = Broker.new(limits, seed)
+    let m = model_new(rseed)
+    let r = MRng { s: rseed }
+    for _ in 0..steps {
+        model_random_step(mut b, mut m, mut r)
+    }
+    m
+}
+
+test "model random walk invariants on two small configs" {
+    let all_cov: u64 = 0
+    let cfg_a: Vec<u64> = [0x1111, 0x2222, 0x3333]
+    for gi in 0..cfg_a.len() {
+        let s = cfg_a[gi]
+        let first = random_walk(limits_a(), test_seed(), 220, s)
+        let second = random_walk(limits_a(), test_seed(), 220, s)
+        assert first.trace.view_of().eq(second.trace.view_of())
+        all_cov = all_cov | first.cov
+    }
+    let cfg_b: Vec<u64> = [0x4444, 0x5555, 0x6666]
+    for gi in 0..cfg_b.len() {
+        let s = cfg_b[gi]
+        let first = random_walk(limits_b(), test_seed(), 220, s)
+        let second = random_walk(limits_b(), test_seed(), 220, s)
+        assert first.trace.view_of().eq(second.trace.view_of())
+        all_cov = all_cov | first.cov
+    }
+    // All 19 action categories were exercised by the walk.
+    assert all_cov == 0x7FFFF
+}
+
+test "model exhaustive small depth on two configs" {
+    let n_a = exhaustive_check(limits_a(), test_seed(), 5, 21, "A")
+    assert n_a > 1000
+    let n_b = exhaustive_check(limits_b(), test_seed(), 5, 21, "B")
+    assert n_b > 1000
+}
+
+// ---- targeted protocol checks with invariants after every step ----
+
+priv fn mstep(mut b: Broker, mut m: Model) {
+    model_drain_dirty(mut b, mut m)
+    model_check(mut b, mut m)
+}
+
+priv fn take_frames(mut b: Broker, mut m: Model, h: u64) -> Vec<OutFrame> {
+    let out = take_out(mut b, h)
+    let (q1, ok) = out_q1_bytes(out.view_of())
+    if !ok {
+        model_abort(m, "take_out emitted malformed server frames")
+    }
+    ledger_add(mut m.ledger, h, out.len(), q1)
+    mstep(mut b, mut m)
+    parse_out(out.view_of())
+}
+
+priv fn take_written(mut b: Broker, mut m: Model, h: u64) -> Vec<OutFrame> {
+    let fr = take_frames(mut b, mut m, h)
+    let pending: u64 = if h < m.ledger.out.len() { m.ledger.out[h] } else { 0 }
+    if pending > 0 {
+        act_wrote(mut b, mut m, h, pending)
+        mstep(mut b, mut m)
+    }
+    fr
+}
+
+priv fn m_open(mut b: Broker, mut m: Model, h: u64) {
+    let ok = act_open(mut b, mut m, h)
+    mstep(mut b, mut m)
+    assert ok
+}
+
+priv fn m_send(mut b: Broker, mut m: Model, h: u64, pkt: std.bytes.Bytes) {
+    act_receive(mut b, mut m, h, pkt)
+    mstep(mut b, mut m)
+}
+
+test "model protocol qos2 inbound dedupe and unknown pubrel" {
+    let b = Broker.new(Limits.standard(), test_seed())
+    let m = model_new(1)
+    m_open(mut b, mut m, 1)
+    m_open(mut b, mut m, 2)
+    m_send(mut b, mut m, 1, md_connect_pkt("sub", true, 0, false, 0, false, "", ""))
+    let _ = take_frames(mut b, mut m, 1)
+    m_send(mut b, mut m, 2, md_connect_pkt("pub", true, 0, false, 0, false, "", ""))
+    let _ = take_frames(mut b, mut m, 2)
+    m_send(mut b, mut m, 1, md_subscribe_pkt(1, "a/#", 2))
+    let a1 = take_frames(mut b, mut m, 1)
+    assert a1.len() == 1 && a1[0].typ == 9 && a1[0].body[2] == 2
+    m_send(mut b, mut m, 1, md_subscribe_pkt(2, "a/+", 2))
+    let a2 = take_frames(mut b, mut m, 1)
+    assert a2.len() == 1 && a2[0].typ == 9 && a2[0].body[2] == 2
+
+    // First QoS2 PUBLISH: only PUBREC, no retained store, no delivery.
+    m_send(mut b, mut m, 2, md_publish_pkt("a/b", "m", 2, true, false, 7))
+    let r1 = take_frames(mut b, mut m, 2)
+    assert r1.len() == 1 && r1[0].typ == 5 && r1[0].pid == 7
+    assert take_frames(mut b, mut m, 1).is_empty()
+    assert ret_find(b, "a/b").is_none()
+    assert b.sessions[find_slot(b, 2) ?? 0].pending_in.len() == 1
+
+    // Duplicate PUBLISH for the same pending pid before PUBREL: PUBREC only, still no delivery.
+    m_send(mut b, mut m, 2, md_publish_pkt("a/b", "ignored", 2, true, true, 7))
+    let r2 = take_frames(mut b, mut m, 2)
+    assert r2.len() == 1 && r2[0].typ == 5 && r2[0].pid == 7
+    assert take_frames(mut b, mut m, 1).is_empty()
+    assert ret_find(b, "a/b").is_none()
+    assert b.sessions[find_slot(b, 2) ?? 0].pending_in.len() == 1
+
+    // PUBREL completes once: PUBCOMP plus exactly one delivery per matching subscription.
+    m_send(mut b, mut m, 2, md_ack_pkt(2, 7))
+    let r3 = take_frames(mut b, mut m, 2)
+    assert r3.len() == 1 && r3[0].typ == 7 && r3[0].pid == 7
+    let d1 = take_frames(mut b, mut m, 1)
+    assert d1.len() == 2
+    assert d1[0].typ == 3 && d1[0].qos == 2 && !d1[0].dup && !d1[0].retain
+    assert d1[1].typ == 3 && d1[1].qos == 2 && !d1[1].dup && !d1[1].retain
+    assert d1[0].topic == "a/b" && d1[0].payload.view_of().eq(b"m")
+    assert d1[1].topic == "a/b" && d1[1].payload.view_of().eq(b"m")
+    assert d1[0].pid != 0 && d1[1].pid != 0 && d1[0].pid != d1[1].pid
+    assert ret_find(b, "a/b").is_some()
+    assert b.sessions[find_slot(b, 2) ?? 0].pending_in.is_empty()
+
+    // Duplicate and unknown PUBREL: PUBCOMP only, no redelivery.
+    m_send(mut b, mut m, 2, md_ack_pkt(2, 7))
+    let r4 = take_frames(mut b, mut m, 2)
+    assert r4.len() == 1 && r4[0].typ == 7 && r4[0].pid == 7
+    assert take_frames(mut b, mut m, 1).is_empty()
+    m_send(mut b, mut m, 2, md_ack_pkt(2, 99))
+    let r5 = take_frames(mut b, mut m, 2)
+    assert r5.len() == 1 && r5[0].typ == 7 && r5[0].pid == 99
+    assert take_frames(mut b, mut m, 1).is_empty()
+}
+
+test "model protocol outbound qos1 and qos2 state machines" {
+    let lim = Limits { max_inflight: 1, retry_ms: 100, ..Limits.standard() }
+    let b = Broker.new(lim, test_seed())
+    let m = model_new(2)
+    m_open(mut b, mut m, 1)
+    m_open(mut b, mut m, 2)
+    m_send(mut b, mut m, 1, md_connect_pkt("sub", true, 0, false, 0, false, "", ""))
+    let _ = take_frames(mut b, mut m, 1)
+    m_send(mut b, mut m, 2, md_connect_pkt("pub", true, 0, false, 0, false, "", ""))
+    let _ = take_frames(mut b, mut m, 2)
+    m_send(mut b, mut m, 1, md_subscribe_pkt(1, "t/#", 2))
+    let sa = take_frames(mut b, mut m, 1)
+    assert sa.len() == 1 && sa[0].typ == 9
+
+    // QoS1 first delivery DUP=0, then waiting FIFO behind max_inflight=1.
+    m_send(mut b, mut m, 2, md_publish_pkt("t/x", "one", 1, false, false, 1))
+    let pa1 = take_frames(mut b, mut m, 2)
+    assert pa1.len() == 1 && pa1[0].typ == 4 && pa1[0].pid == 1
+    let f1 = take_frames(mut b, mut m, 1)
+    assert f1.len() == 1 && f1[0].typ == 3 && f1[0].qos == 1 && !f1[0].dup
+    let pid1 = f1[0].pid
+    assert pid1 != 0 && f1[0].payload.view_of().eq(b"one")
+    m_send(mut b, mut m, 2, md_publish_pkt("t/x", "two", 1, false, false, 2))
+    let pa2 = take_frames(mut b, mut m, 2)
+    assert pa2.len() == 1 && pa2[0].typ == 4 && pa2[0].pid == 2
+    assert take_frames(mut b, mut m, 1).is_empty()
+    let sslot = find_slot(b, 1) ?? 0
+    assert b.sessions[sslot].inflight.len() == 1 && b.sessions[sslot].waiting.len() == 1
+
+    // Retry is DUP=1 with the same pid, not a new pid.
+    act_tick(mut b, mut m, 100)
+    mstep(mut b, mut m)
+    let rt = take_frames(mut b, mut m, 1)
+    assert rt.len() == 1 && rt[0].typ == 3 && rt[0].qos == 1 && rt[0].dup && rt[0].pid == pid1
+    assert rt[0].payload.view_of().eq(b"one")
+
+    // PUBACK releases and promotes the waiting message with a fresh pid, DUP=0.
+    m_send(mut b, mut m, 1, md_ack_pkt(0, pid1))
+    let f2 = take_frames(mut b, mut m, 1)
+    assert f2.len() == 1 && f2[0].typ == 3 && f2[0].qos == 1 && !f2[0].dup
+    assert f2[0].payload.view_of().eq(b"two")
+    let pid2 = f2[0].pid
+    assert pid2 != 0 && pid2 != pid1
+    assert b.sessions[sslot].waiting.len() == 0 && b.sessions[sslot].inflight.len() == 1
+    m_send(mut b, mut m, 1, md_ack_pkt(0, pid2))
+    assert take_frames(mut b, mut m, 1).is_empty()
+
+    // QoS2 outbound: PUBLISH -> retry PUBLISH DUP -> PUBREC -> PUBREL -> retry PUBREL -> PUBCOMP.
+    m_send(mut b, mut m, 1, md_subscribe_pkt(2, "q", 2))
+    let sq = take_frames(mut b, mut m, 1)
+    assert sq.len() == 1 && sq[0].typ == 9
+    m_send(mut b, mut m, 2, md_publish_pkt("q", "z", 2, false, false, 3))
+    let pr = take_frames(mut b, mut m, 2)
+    assert pr.len() == 1 && pr[0].typ == 5 && pr[0].pid == 3
+    m_send(mut b, mut m, 2, md_ack_pkt(2, 3))
+    let pc = take_frames(mut b, mut m, 2)
+    assert pc.len() == 1 && pc[0].typ == 7 && pc[0].pid == 3
+    let q1f = take_frames(mut b, mut m, 1)
+    assert q1f.len() == 1 && q1f[0].typ == 3 && q1f[0].qos == 2 && !q1f[0].dup
+    let qpid = q1f[0].pid
+    assert qpid != 0 && q1f[0].payload.view_of().eq(b"z")
+
+    act_tick(mut b, mut m, 100)
+    mstep(mut b, mut m)
+    let q2f = take_frames(mut b, mut m, 1)
+    assert q2f.len() == 1 && q2f[0].typ == 3 && q2f[0].qos == 2 && q2f[0].dup && q2f[0].pid == qpid
+
+    m_send(mut b, mut m, 1, md_ack_pkt(1, qpid))
+    let rel1 = take_frames(mut b, mut m, 1)
+    assert rel1.len() == 1 && rel1[0].typ == 6 && rel1[0].pid == qpid && rel1[0].flags == 2
+    assert b.sessions[sslot].inflight.len() == 1 && b.sessions[sslot].inflight[0].state == INFLIGHT_AWAIT_PUBCOMP
+
+    act_tick(mut b, mut m, 100)
+    mstep(mut b, mut m)
+    let rel2 = take_frames(mut b, mut m, 1)
+    assert rel2.len() == 1 && rel2[0].typ == 6 && rel2[0].pid == qpid
+    m_send(mut b, mut m, 1, md_ack_pkt(3, qpid))
+    assert take_frames(mut b, mut m, 1).is_empty()
+    assert b.sessions[sslot].inflight.len() == 0
+
+    // Unknown PUBREC still answers PUBREL without changing inflight.
+    m_send(mut b, mut m, 1, md_ack_pkt(1, 777))
+    let ur = take_frames(mut b, mut m, 1)
+    assert ur.len() == 1 && ur[0].typ == 6 && ur[0].pid == 777
+    assert b.sessions[sslot].inflight.len() == 0
+}
+
+test "model protocol retained and will semantics" {
+    let b = Broker.new(Limits.standard(), test_seed())
+    let m = model_new(3)
+    m_open(mut b, mut m, 1)
+    m_send(mut b, mut m, 1, md_connect_pkt("pub", true, 0, false, 0, false, "", ""))
+    let _ = take_frames(mut b, mut m, 1)
+    m_open(mut b, mut m, 2)
+    m_send(mut b, mut m, 2, md_connect_pkt("s1", true, 0, false, 0, false, "", ""))
+    let _ = take_frames(mut b, mut m, 2)
+    m_open(mut b, mut m, 3)
+    m_send(mut b, mut m, 3, md_connect_pkt("s0", true, 0, false, 0, false, "", ""))
+    let _ = take_frames(mut b, mut m, 3)
+
+    // Store retained with QoS 2 (inbound complete handshake).
+    m_send(mut b, mut m, 1, md_publish_pkt("r/x", "keep", 2, true, false, 1))
+    let pr1 = take_frames(mut b, mut m, 1)
+    assert pr1.len() == 1 && pr1[0].typ == 5 && pr1[0].pid == 1
+    m_send(mut b, mut m, 1, md_ack_pkt(2, 1))
+    let pc1 = take_frames(mut b, mut m, 1)
+    assert pc1.len() == 1 && pc1[0].typ == 7 && pc1[0].pid == 1
+    assert ret_find(b, "r/x").is_some()
+
+    // Replay honors min(stored QoS, granted QoS) and retain flag.
+    m_send(mut b, mut m, 2, md_subscribe_pkt(1, "r/#", 1))
+    let s1 = take_frames(mut b, mut m, 2)
+    assert s1.len() == 2 && s1[0].typ == 9 && s1[0].body[2] == 1
+    assert s1[1].typ == 3 && s1[1].qos == 1 && s1[1].retain && !s1[1].dup
+    assert s1[1].topic == "r/x" && s1[1].payload.view_of().eq(b"keep")
+    m_send(mut b, mut m, 3, md_subscribe_pkt(1, "r/#", 0))
+    let s0 = take_frames(mut b, mut m, 3)
+    assert s0.len() == 2 && s0[0].typ == 9 && s0[0].body[2] == 0
+    assert s0[1].typ == 3 && s0[1].qos == 0 && s0[1].retain
+    assert s0[1].payload.view_of().eq(b"keep")
+
+    // Empty retained payload clears the store but still forwards live to every match.
+    m_send(mut b, mut m, 1, md_publish_pkt("r/x", "", 0, true, false, 0))
+    let live1 = take_frames(mut b, mut m, 2)
+    assert live1.len() == 1 && live1[0].typ == 3 && live1[0].qos == 0 && !live1[0].retain
+    assert live1[0].payload.is_empty()
+    let live0 = take_frames(mut b, mut m, 3)
+    assert live0.len() == 1 && live0[0].typ == 3 && live0[0].qos == 0 && !live0[0].retain
+    assert live0[0].payload.is_empty()
+    assert ret_find(b, "r/x").is_none() && b.ret_count == 0
+
+    // Watcher for wills.
+    m_open(mut b, mut m, 4)
+    m_send(mut b, mut m, 4, md_connect_pkt("watch", true, 0, false, 0, false, "", ""))
+    let _ = take_frames(mut b, mut m, 4)
+    m_send(mut b, mut m, 4, md_subscribe_pkt(1, "w/#", 0))
+    let _ = take_frames(mut b, mut m, 4)
+
+    // Normal DISCONNECT clears the will: no publish.
+    m_open(mut b, mut m, 5)
+    m_send(mut b, mut m, 5, md_connect_pkt("wclean", true, 0, true, 1, false, "w/a", "gone"))
+    let _ = take_frames(mut b, mut m, 5)
+    m_send(mut b, mut m, 5, md_disconnect_pkt())
+    act_closed(mut b, mut m, 5)
+    mstep(mut b, mut m)
+    assert take_frames(mut b, mut m, 4).is_empty()
+
+    // Abnormal close publishes the will exactly once.
+    m_open(mut b, mut m, 6)
+    m_send(mut b, mut m, 6, md_connect_pkt("wab", true, 0, true, 0, false, "w/a", "gone"))
+    let _ = take_frames(mut b, mut m, 6)
+    act_closed(mut b, mut m, 6)
+    mstep(mut b, mut m)
+    let w1 = take_frames(mut b, mut m, 4)
+    assert w1.len() == 1 && w1[0].typ == 3 && w1[0].topic == "w/a" && w1[0].payload.view_of().eq(b"gone")
+    act_closed(mut b, mut m, 6)
+    mstep(mut b, mut m)
+    assert take_frames(mut b, mut m, 4).is_empty()
+
+    // Keepalive timeout publishes the will once and removes the clean session.
+    m_open(mut b, mut m, 7)
+    m_send(mut b, mut m, 7, md_connect_pkt("wto", true, 1, true, 0, false, "w/t", "timeout"))
+    let _ = take_frames(mut b, mut m, 7)
+    act_tick(mut b, mut m, 1500)
+    mstep(mut b, mut m)
+    assert !has(b, 7)
+    let wt = take_frames(mut b, mut m, 4)
+    assert wt.len() == 1 && wt[0].topic == "w/t" && wt[0].payload.view_of().eq(b"timeout")
+
+    // Takeover publishes the old connection's will exactly once.
+    m_open(mut b, mut m, 8)
+    m_send(mut b, mut m, 8, md_connect_pkt("tk", true, 0, true, 0, false, "w/k", "take"))
+    let _ = take_frames(mut b, mut m, 8)
+    m_open(mut b, mut m, 9)
+    m_send(mut b, mut m, 9, md_connect_pkt("tk", true, 0, false, 0, false, "", ""))
+    let tkout = take_frames(mut b, mut m, 9)
+    assert tkout.len() == 1 && tkout[0].typ == 2 && tkout[0].body[0] == 0
+    assert !has(b, 8) && has(b, 9)
+    let wk = take_frames(mut b, mut m, 4)
+    assert wk.len() == 1 && wk[0].topic == "w/k" && wk[0].payload.view_of().eq(b"take")
+    act_closed(mut b, mut m, 8)
+    mstep(mut b, mut m)
+    assert has(b, 9)
+}
+
+test "model protocol persistent sessions expiry takeover clean discard" {
+    let lim = Limits { retry_ms: 100, session_expiry_ms: 500, max_offline_sessions: 4, ..Limits.standard() }
+    let b = Broker.new(lim, test_seed())
+    let m = model_new(4)
+    m_open(mut b, mut m, 1)
+    m_send(mut b, mut m, 1, md_connect_pkt("pub", true, 0, false, 0, false, "", ""))
+    let _ = take_frames(mut b, mut m, 1)
+
+    // Persistent session subscribes, disconnects, queues one offline message.
+    m_open(mut b, mut m, 2)
+    m_send(mut b, mut m, 2, md_connect_pkt("pers", false, 0, false, 0, false, "", ""))
+    let c2 = take_frames(mut b, mut m, 2)
+    assert c2.len() == 1 && c2[0].typ == 2 && c2[0].body[0] == 0
+    m_send(mut b, mut m, 2, md_subscribe_pkt(1, "p/#", 1))
+    let _ = take_frames(mut b, mut m, 2)
+    act_closed(mut b, mut m, 2)
+    mstep(mut b, mut m)
+    assert !has(b, 2) && find_client_slot(b, "pers").is_some() && b.offline_sessions == 1
+    m_send(mut b, mut m, 1, md_publish_pkt("p/x", "off", 1, false, false, 1))
+    let _ = take_frames(mut b, mut m, 1)
+    let oslot = find_client_slot(b, "pers") ?? 0
+    assert b.sessions[oslot].waiting.len() == 1 && b.sessions[oslot].outbox.is_empty()
+
+    // Reconnect resumes with session_present=1 and promotes waiting FIFO.
+    m_open(mut b, mut m, 3)
+    m_send(mut b, mut m, 3, md_connect_pkt("pers", false, 0, false, 0, false, "", ""))
+    let r13 = take_frames(mut b, mut m, 3)
+    assert r13.len() == 2 && r13[0].typ == 2 && r13[0].body[0] == 1 && r13[0].body[1] == 0
+    assert r13[1].typ == 3 && r13[1].qos == 1 && !r13[1].dup && r13[1].payload.view_of().eq(b"off")
+    let gpid = r13[1].pid
+    assert gpid != 0
+    m_send(mut b, mut m, 3, md_ack_pkt(0, gpid))
+    let _ = take_frames(mut b, mut m, 3)
+    // Subscription survived reconnect.
+    m_send(mut b, mut m, 1, md_publish_pkt("p/y", "again", 1, false, false, 2))
+    let _ = take_frames(mut b, mut m, 1)
+    let g2 = take_frames(mut b, mut m, 3)
+    assert g2.len() == 1 && g2[0].typ == 3 && g2[0].qos == 1 && g2[0].payload.view_of().eq(b"again")
+    let pid_again = g2[0].pid
+
+    // Disconnect with an unacked inflight; reconnect resends PUBLISH DUP=1 same pid.
+    act_closed(mut b, mut m, 3)
+    mstep(mut b, mut m)
+    m_open(mut b, mut m, 4)
+    m_send(mut b, mut m, 4, md_connect_pkt("pers", false, 0, false, 0, false, "", ""))
+    let r24 = take_frames(mut b, mut m, 4)
+    assert r24.len() == 2 && r24[0].typ == 2 && r24[0].body[0] == 1
+    assert r24[1].typ == 3 && r24[1].qos == 1 && r24[1].dup && r24[1].pid == pid_again
+    assert r24[1].payload.view_of().eq(b"again")
+    m_send(mut b, mut m, 4, md_ack_pkt(0, pid_again))
+    let _ = take_frames(mut b, mut m, 4)
+
+    // clean=1 discards the persistent session and its subscriptions.
+    act_closed(mut b, mut m, 4)
+    mstep(mut b, mut m)
+    m_open(mut b, mut m, 5)
+    m_send(mut b, mut m, 5, md_connect_pkt("pers", true, 0, false, 0, false, "", ""))
+    let c5 = take_frames(mut b, mut m, 5)
+    assert c5.len() == 1 && c5[0].typ == 2 && c5[0].body[0] == 0
+    assert find_client_slot(b, "pers") == find_slot(b, 5)
+    assert b.sub_count == 0 && b.offline_sessions == 0
+    m_send(mut b, mut m, 1, md_publish_pkt("p/z", "gone", 1, false, false, 3))
+    let _ = take_frames(mut b, mut m, 1)
+    assert take_frames(mut b, mut m, 5).is_empty()
+
+    // Offline expiry timer removes the stored session.
+    m_open(mut b, mut m, 6)
+    m_send(mut b, mut m, 6, md_connect_pkt("exp", false, 0, false, 0, false, "", ""))
+    let _ = take_frames(mut b, mut m, 6)
+    m_send(mut b, mut m, 6, md_subscribe_pkt(1, "e", 1))
+    let _ = take_frames(mut b, mut m, 6)
+    act_closed(mut b, mut m, 6)
+    mstep(mut b, mut m)
+    assert find_client_slot(b, "exp").is_some()
+    act_tick(mut b, mut m, 500)
+    mstep(mut b, mut m)
+    assert find_client_slot(b, "exp").is_none() && b.offline_sessions == 0
+
+    // Takeover of a persistent online session moves state; old handle close is harmless.
+    m_open(mut b, mut m, 7)
+    m_send(mut b, mut m, 7, md_connect_pkt("tkp", false, 0, false, 0, false, "", ""))
+    let _ = take_frames(mut b, mut m, 7)
+    m_send(mut b, mut m, 7, md_subscribe_pkt(1, "k", 2))
+    let _ = take_frames(mut b, mut m, 7)
+    m_open(mut b, mut m, 8)
+    m_send(mut b, mut m, 8, md_connect_pkt("tkp", false, 0, false, 0, false, "", ""))
+    let r8 = take_frames(mut b, mut m, 8)
+    assert r8.len() == 1 && r8[0].typ == 2 && r8[0].body[0] == 1
+    assert !has(b, 7) && has(b, 8) && b.sub_count == 1
+    act_closed(mut b, mut m, 7)
+    mstep(mut b, mut m)
+    assert has(b, 8) && find_client_slot(b, "tkp") == find_slot(b, 8)
+    // clean=1 replacement of that persistent session discards its filter.
+    m_open(mut b, mut m, 9)
+    m_send(mut b, mut m, 9, md_connect_pkt("tkp", true, 0, false, 0, false, "", ""))
+    let r9 = take_frames(mut b, mut m, 9)
+    assert r9.len() == 1 && r9[0].typ == 2 && r9[0].body[0] == 0
+    assert b.sub_count == 0
+
+    // Cleanup every remaining session: accounting and slabs return to zero.
+    act_closed(mut b, mut m, 1)
+    act_closed(mut b, mut m, 5)
+    act_closed(mut b, mut m, 9)
+    act_tick(mut b, mut m, 1000000)
+    mstep(mut b, mut m)
+    assert stored_bytes(b) == 0 && alive_messages(b) == 0
+    assert b.ret_count == 0 && b.ret_bytes == 0 && b.sub_count == 0
+    assert b.live_sessions == 0 && b.offline_sessions == 0
+    assert b.sessions.len() == b.free_slots.len() || b.sessions.is_empty()
+    assert b.messages.len() == b.msg_free.len()
+}
+
+test "model outbox backpressure partial writes and closing drain" {
+    let lim = Limits { max_outbox: 40, ..Limits.standard() }
+    let b = Broker.new(lim, test_seed())
+    let m = model_new(5)
+    m_open(mut b, mut m, 1)
+    m_send(mut b, mut m, 1, md_connect_pkt("bp", true, 0, false, 0, false, "", ""))
+    let _ = take_written(mut b, mut m, 1)
+    m_send(mut b, mut m, 1, md_subscribe_pkt(1, "t", 0))
+    let _ = take_written(mut b, mut m, 1)
+    assert should_read(b, 1)
+
+    // One 35-byte frame: at/above high (30) but fits max_outbox (40).
+    let payload = "abcdefghijklmnopqrstuvwxyz0123"
+    m_send(mut b, mut m, 1, md_publish_pkt("t", payload, 0, false, false, 0))
+    assert !is_closing(b, 1) && !should_read(b, 1)
+    let f1 = take_frames(mut b, mut m, 1)
+    assert f1.len() == 1 && f1[0].total == 35
+    assert !should_read(b, 1)
+    act_wrote(mut b, mut m, 1, 5)
+    mstep(mut b, mut m)
+    assert !should_read(b, 1) // pending 30 still above low 20
+    act_wrote(mut b, mut m, 1, 9)
+    mstep(mut b, mut m)
+    assert !should_read(b, 1) // pending 21 still above low 20
+    act_wrote(mut b, mut m, 1, 1)
+    mstep(mut b, mut m)
+    assert should_read(b, 1) // pending 20 resumes reads
+    act_wrote(mut b, mut m, 1, 1000) // over-report is clamped, never underflows stored
+    mstep(mut b, mut m)
+    assert should_read(b, 1) && stored_bytes(b) == 3
+
+    // Two overlapping subscriptions on one publish emit two 35-byte frames (> max_outbox):
+    // closing, but drain then closed removes it.
+    m_send(mut b, mut m, 1, md_subscribe_pkt(2, "t/#", 0))
+    let _ = take_written(mut b, mut m, 1)
+    assert should_read(b, 1)
+    m_send(mut b, mut m, 1, md_publish_pkt("t", payload, 0, false, false, 0))
+    assert is_closing(b, 1) && !should_read(b, 1)
+    let both = take_frames(mut b, mut m, 1)
+    assert both.len() == 2 && both[0].total == 35 && both[1].total == 35
+    assert is_closing(b, 1) && has(b, 1)
+    act_wrote(mut b, mut m, 1, 70)
+    mstep(mut b, mut m)
+    assert is_closing(b, 1) && !should_read(b, 1)
+    assert stored_bytes(b) == 6
+    act_closed(mut b, mut m, 1)
+    mstep(mut b, mut m)
+    assert !has(b, 1) && stored_bytes(b) == 0
+}
+
+test "model persistence export decode satisfies invariants and exact stored bytes" {
+    let lim = Limits { retry_ms: 100, session_expiry_ms: 60000, ..Limits.standard() }
+    let b = Broker.new(lim, test_seed())
+    let m = model_new(6)
+    m_open(mut b, mut m, 1)
+    m_send(mut b, mut m, 1, md_connect_pkt("p1", false, 0, false, 0, false, "", ""))
+    let _ = take_written(mut b, mut m, 1)
+    m_send(mut b, mut m, 1, md_subscribe_pkt(1, "a/#", 2))
+    let _ = take_written(mut b, mut m, 1)
+    m_open(mut b, mut m, 2)
+    m_send(mut b, mut m, 2, md_connect_pkt("p2", false, 0, false, 0, false, "", ""))
+    let _ = take_written(mut b, mut m, 2)
+    m_send(mut b, mut m, 2, md_publish_pkt("a/x", "one", 2, true, false, 1))
+    let _ = take_written(mut b, mut m, 2)
+    m_send(mut b, mut m, 2, md_ack_pkt(2, 1))
+    let _ = take_written(mut b, mut m, 2)
+    let _ = take_written(mut b, mut m, 1) // h1 keeps unacked qos2 inflight
+    act_closed(mut b, mut m, 1)
+    mstep(mut b, mut m)
+    m_send(mut b, mut m, 2, md_publish_pkt("a/y", "two", 1, false, false, 2))
+    let _ = take_written(mut b, mut m, 2)
+    m_send(mut b, mut m, 2, md_publish_pkt("z", "pend", 2, false, false, 3))
+    let _ = take_written(mut b, mut m, 2) // h2 keeps inbound qos2 pending
+    act_closed(mut b, mut m, 2)
+    mstep(mut b, mut m)
+    let before_stored = stored_bytes(b)
+    let blob = export_state(b)
+    let decoded_opt = decode_state(lim, test_seed(), blob.view_of(), 100)
+    let .Some(d) = decoded_opt else { assert false; return }
+    let dm = model_new(90)
+    dm.now = 100
+    model_check(mut d, mut dm)
+    assert stored_bytes(d) == before_stored
+    assert d.offline_sessions == 2 && d.ret_count == 1 && d.sub_count == 1
+    // Expiry removes both sessions; retained remains accounted.
+    act_tick(mut d, mut dm, 60000)
+    model_check(mut d, mut dm)
+    assert d.offline_sessions == 0 && stored_bytes(d) == 6
+}

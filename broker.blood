@@ -19,6 +19,8 @@ pub const MAX_OFFLINE_SESSIONS: u64 = 10000
 
 /// Kernel work budget: complete packets handled per `receive`/`service` call for one session.
 pub const WORK_PACKETS: u64 = 64
+/// Expensive auth checks allowed per event-loop round (one PBKDF2 CONNECT at a time).
+pub const AUTH_BUDGET_PER_ROUND: u64 = 1
 /// Retained replay batch: messages enqueued per batch before yielding to the runtime.
 pub const REPLAY_BATCH: u64 = 32
 
@@ -266,6 +268,8 @@ pub struct Broker {
     pub limits: Limits,
     pub auth: AuthPolicy,
     pub acl: AclPolicy,
+    /// Remaining expensive CONNECT authentications allowed this round.
+    priv auth_budget: u64,
     priv key: std.crypto.SipKey,
     priv by_handle: std.Map<u64, u64>,
     priv by_client: std.SecureMap<str, u64>,
@@ -368,6 +372,7 @@ pub fn Broker.new(limits: Limits, seed: [u8; 16]) -> Broker {
         limits: copy_limits(limits),
         auth: AuthPolicy.open(),
         acl: AclPolicy.open(),
+        auth_budget: AUTH_BUDGET_PER_ROUND,
         key: key,
         by_handle: std.Map.new<u64, u64>(),
         by_client: std.SecureMap.with_key<str, u64>(key),
@@ -419,6 +424,11 @@ pub fn stats(b: Broker) -> BrokerStats {
 pub fn configure_policy(mut b: Broker, move auth: AuthPolicy, move acl: AclPolicy) {
     let _old_auth = std.mem.replace(mut b.auth, move auth)
     let _old_acl = std.mem.replace(mut b.acl, move acl)
+}
+
+/// Resets the per-round CONNECT auth budget; the runtime calls this once per event-loop turn.
+pub fn begin_auth_round(mut b: Broker) {
+    b.auth_budget = AUTH_BUDGET_PER_ROUND
 }
 
 /// Total logical bytes accounted to clients, subscriptions, retained state and queued output.
@@ -612,6 +622,12 @@ pub fn is_closing(b: Broker, handle: u64) -> bool {
     b.sessions[slot].closing
 }
 
+/// True when the session exists and its CONNECT handshake completed.
+pub fn is_connected(b: Broker, handle: u64) -> bool {
+    let .Some(slot) = find_slot(b, handle) else { return false }
+    slot < b.sessions.len() && b.sessions[slot].alive && b.sessions[slot].connected
+}
+
 /// Outbox high-water mark (~3/4 of `max_outbox`): pending output at or above it pauses reads.
 pub fn outbox_high(l: Limits) -> u64 {
     l.max_outbox - l.max_outbox / 4
@@ -636,6 +652,9 @@ pub fn should_read(b: Broker, handle: u64) -> bool {
 priv fn inbox_has_frame(s: Session, max_packet: u64) -> bool {
     if s.inbox.is_empty() {
         return false
+    }
+    if early_malformed(s.inbox.view_of(), s.connected) {
+        return true
     }
     match peek_frame(s.inbox.view_of(), max_packet) {
         .NeedMore => false,
@@ -2506,6 +2525,11 @@ priv fn process_inbox_budget(mut b: Broker, mut s: Session, slot: u64, now: u64,
         if s.closing || s.backpressured || done >= limit {
             break
         }
+        if early_malformed(s.inbox.view_of(), s.connected) {
+            s.close_reason = DISCONNECT_ERROR
+            s.closing = true
+            break
+        }
         match peek_frame(s.inbox.view_of(), max_packet) {
             .NeedMore => break,
             .Bad => {
@@ -2513,6 +2537,10 @@ priv fn process_inbox_budget(mut b: Broker, mut s: Session, slot: u64, now: u64,
                 break
             },
             .Ready { kind, total, body_at } => {
+                let is_connect = (kind >> 4) == 1
+                if !s.connected && b.auth.enabled && is_connect && b.auth_budget == 0 {
+                    break
+                }
                 let parsed: Parsed = try {
                     let body = s.inbox.view_range(body_at, total)
                     let p = parse_packet(kind, body)?
@@ -2524,6 +2552,9 @@ priv fn process_inbox_budget(mut b: Broker, mut s: Session, slot: u64, now: u64,
                 s.inbox.consume(total)
                 match parsed {
                     .Ok { packet } => {
+                        if b.auth.enabled && is_connect && !s.connected && b.auth_budget > 0 {
+                            b.auth_budget -= 1
+                        }
                         s.last_packet_at = now
                         handle_packet(mut b, mut s, slot, move packet, now)
                         done += 1
@@ -3844,6 +3875,26 @@ priv fn connect_will_pkt(id: str, wtopic: str, wpayload: str, retain: bool) -> s
     out.push_str(wtopic)
     out.push_u16_be(wpayload.len().to_u16())
     out.push_str(wpayload)
+    out
+}
+
+/// CONNECT with client id `id`, username `user` and password `pw` (clean session on).
+priv fn connect_user_pkt(id: str, user: str, pw: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let remaining = 12 + id.len() + 2 + user.len() + 2 + pw.len()
+    out.push_byte(0x10)
+    push_remaining(mut out, remaining)
+    out.push_u16_be(4)
+    out.push_str("MQTT")
+    out.push_byte(4)
+    out.push_byte(0xc2)
+    out.push_u16_be(60)
+    out.push_u16_be(id.len().to_u16())
+    out.push_str(id)
+    out.push_u16_be(user.len().to_u16())
+    out.push_str(user)
+    out.push_u16_be(pw.len().to_u16())
+    out.push_str(pw)
     out
 }
 
@@ -7658,4 +7709,117 @@ test "keepalive heap stays bounded behind earlier timers and rekeys lazily" {
     assert has(b, 1)
     tick(mut b, 20000)
     assert !has(b, 1) && deadline(mut b) == NO_DEADLINE
+}
+
+test "early malformed headers close before the body and trailing bytes close" {
+    let b = new_broker()
+    // Pre-CONNECT non-CONNECT first byte closes without waiting for remaining length/body.
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, b"\x30", 0)
+    assert is_closing(b, 1) && take_out(mut b, 1).is_empty()
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, b"\x00", 0)
+    assert is_closing(b, 2)
+    // Bare CONNECT header still waits for its varint/body.
+    assert open(mut b, 3, 0)
+    receive(mut b, 3, b"\x10", 0)
+    assert !is_closing(b, 3)
+    receive(mut b, 3, b"\x00", 0)
+    assert is_closing(b, 3)
+
+    // Connected reserved type 0 closes on the first byte.
+    open_connected(mut b, 4, "c4")
+    receive(mut b, 4, b"\x00", 0)
+    assert is_closing(b, 4)
+
+    // Fixed-length wrong RL closes before any body; correct RL waits for the body.
+    open_connected(mut b, 5, "c5")
+    receive(mut b, 5, b"\x40\x01", 0)
+    assert is_closing(b, 5) && take_out(mut b, 5).is_empty()
+    open_connected(mut b, 6, "c6")
+    receive(mut b, 6, b"\x62\x01", 0)
+    assert is_closing(b, 6)
+    open_connected(mut b, 7, "c7")
+    receive(mut b, 7, b"\xb0\x01", 0)
+    assert is_closing(b, 7)
+    open_connected(mut b, 8, "c8")
+    receive(mut b, 8, b"\xc0\x01", 0)
+    assert is_closing(b, 8)
+    open_connected(mut b, 9, "c9")
+    receive(mut b, 9, b"\xe0\x01", 0)
+    assert is_closing(b, 9)
+    open_connected(mut b, 10, "c10")
+    receive(mut b, 10, b"\x40\x02", 0)
+    assert !is_closing(b, 10)
+    receive(mut b, 10, b"\x00\x01", 0)
+    assert !is_closing(b, 10) && take_out(mut b, 10).is_empty()
+
+    // A trailing invalid header after a valid frame closes promptly.
+    open_connected(mut b, 11, "c11")
+    receive(mut b, 11, b"\x50\x02\x00\x63\x07", 0)
+    let rel = take_out(mut b, 11)
+    let want_rel = pubrel_pkt(0x63)
+    assert rel.view_of().eq(want_rel.view_of())
+    assert is_closing(b, 11)
+}
+
+test "early fixed-header rejection fires the will without sending a reply" {
+    let b = new_broker()
+    assert open(mut b, 1, 0)
+    receive(mut b, 1, connect_pkt("watch"), 0)
+    let _ = take_out(mut b, 1)
+    receive(mut b, 1, subscribe_pkt(1, "pe/#", 0), 0)
+    let _ = take_out(mut b, 1)
+
+    assert open(mut b, 2, 0)
+    receive(mut b, 2, connect_will_pkt("v", "pe/x", "bad", false), 0)
+    let _ = take_out(mut b, 2)
+    receive(mut b, 2, b"\x40\x01", 0)
+    assert is_closing(b, 2) && take_out(mut b, 2).is_empty()
+    closed(mut b, 2, 0)
+    let got = take_out(mut b, 1)
+    assert got.view_of().eq(b"\x30\x09\x00\x04pe/xbad")
+}
+
+test "auth budget processes one CONNECT per round and defers the rest" {
+    let b = Broker.new(Limits.standard(), test_seed())
+    configure_policy(mut b, AuthPolicy { enabled: true, allow_anonymous: true, users: Vec.new() }, AclPolicy.open())
+    assert open(mut b, 1, 0)
+    assert open(mut b, 2, 0)
+    assert open(mut b, 3, 0)
+    let c1 = connect_pkt("a1")
+    let c2 = connect_pkt("a2")
+    receive(mut b, 1, c1.view_of(), 0)
+    receive(mut b, 2, c2.view_of(), 0)
+    let bad = connect_user_pkt("a3", "u", "p")
+    receive(mut b, 3, bad.view_of(), 0)
+    assert is_connected(b, 1)
+    assert !is_connected(b, 2) && !is_closing(b, 2)
+    assert !is_connected(b, 3) && !is_closing(b, 3)
+    let slot2 = find_slot(b, 2) ?? 999
+    assert b.sessions[slot2].inbox.len() == c2.len()
+    assert has_work(b)
+    let ok1 = take_out(mut b, 1)
+    assert ok1.view_of().eq(b"\x20\x02\x00\x00")
+
+    // Same round: no second auth, deferred frames stay buffered and queued.
+    service(mut b, 0)
+    assert !is_connected(b, 2) && has_work(b)
+    assert take_out(mut b, 2).is_empty()
+
+    // Next round admits the second buffered CONNECT.
+    begin_auth_round(mut b)
+    service(mut b, 0)
+    assert is_connected(b, 2)
+    let ok2 = take_out(mut b, 2)
+    assert ok2.view_of().eq(b"\x20\x02\x00\x00")
+    assert has_work(b)
+
+    // One more round refuses the wrong-credential CONNECT with CONNACK 4 and closes.
+    begin_auth_round(mut b)
+    service(mut b, 0)
+    assert !is_connected(b, 3) && is_closing(b, 3)
+    let refused = take_out(mut b, 3)
+    assert refused.view_of().eq(b"\x20\x02\x00\x04")
+    assert !has_work(b)
 }

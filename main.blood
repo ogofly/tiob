@@ -64,5 +64,5 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
         return 1
     }
     let (auth, acl) = policies
-    serve(cfg.listen, cfg.limits, cfg.data_dir, cfg.closing_timeout_ms, cfg.log_level, move cfg.metrics_listen, move auth, move acl)
+    serve(cfg.listen, cfg.limits, cfg.data_dir, cfg.closing_timeout_ms, cfg.connect_timeout_ms, cfg.metrics_timeout_ms, cfg.log_level, move cfg.metrics_listen, move auth, move acl)
 }

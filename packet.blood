@@ -79,6 +79,44 @@ pub fn peek_frame(bytes: [u8], max_packet: u64) -> Frame {
     }
 }
 
+
+/// True when the fixed header is already malformed before the whole frame arrives:
+/// a non-CONNECT first packet before CONNECT, reserved type 0 after CONNECT, or a complete
+/// remaining length that is wrong for a fixed-length client packet. An incomplete varint waits.
+pub fn early_malformed(bytes: [u8], connected: bool) -> bool {
+    if bytes.len() == 0 {
+        return false
+    }
+    let typ = bytes[0] >> 4
+    if connected {
+        if typ == 0 {
+            return true
+        }
+    } else if typ != 1 {
+        return true
+    }
+    loop (i: u64 = 0, value: u64 = 0, mult: u64 = 1) {
+        if i >= 4 {
+            break false
+        }
+        if 1 + i >= bytes.len() {
+            break false
+        }
+        let b = bytes[1 + i]
+        value += (b & 127).to_u64() * mult
+        if (b & 128) == 0 {
+            if typ == 4 || typ == 5 || typ == 6 || typ == 7 || typ == 11 {
+                break value != 2
+            }
+            if typ == 12 || typ == 13 || typ == 14 {
+                break value != 0
+            }
+            break false
+        }
+        continue(i + 1, value, mult * 128)
+    }
+}
+
 /// Appends a remaining-length varint.
 pub fn push_remaining(mut out: std.bytes.Bytes, len: u64) {
     let x = len
@@ -810,4 +848,67 @@ test "PUBREC, PUBREL and PUBCOMP parse only canonical flags, length and packet i
         assert parse_code(code, b"\x00\x00") == 1
         assert parse_code(code, b"\x00\x01\x00") == 1
     }
+}
+
+test "early_malformed rejects bad first byte and fixed lengths before the body" {
+    // Before CONNECT only the CONNECT header type is acceptable; 0x10 alone waits for RL/body.
+    assert !early_malformed(b"", false)
+    assert !early_malformed(b"\x10", false)
+    assert !early_malformed(b"\x10\x00", false)
+    for ptype in 0..=15 {
+        if ptype != 1 {
+            let buf: Vec<u8> = [(ptype << 4).to_u8()]
+            assert early_malformed(buf.view_of(), false)
+        } else {
+            assert !early_malformed(b"\x10", false)
+        }
+    }
+    // After CONNECT type 0 closes on the first byte; type 15 still waits for its length/body.
+    assert early_malformed(b"\x00", true)
+    assert early_malformed(b"\x00\x05", true)
+    assert !early_malformed(b"\xf0", true)
+    assert !early_malformed(b"\xf0\x00", true)
+    assert !early_malformed(b"\x30", true)
+    // Fixed two-byte length types reject any other complete remaining length without a body.
+    let two: Vec<u8> = [0x40, 0x50, 0x62, 0x70, 0xB0]
+    for i in 0..two.len() {
+        let h = two[i]
+        let h1: Vec<u8> = [h]
+        let ok: Vec<u8> = [h, 2]
+        let bad0: Vec<u8> = [h, 0]
+        let bad1: Vec<u8> = [h, 1]
+        let bad3: Vec<u8> = [h, 3]
+        let bad127: Vec<u8> = [h, 127]
+        assert !early_malformed(ok.view_of(), true)
+        assert early_malformed(bad0.view_of(), true)
+        assert early_malformed(bad1.view_of(), true)
+        assert early_malformed(bad3.view_of(), true)
+        assert early_malformed(bad127.view_of(), true)
+        assert !early_malformed(h1.view_of(), true)
+        assert !early_malformed(b"\x40\x80", true)
+    }
+    // Zero-byte length types reject non-zero remaining lengths.
+    let zero: Vec<u8> = [0xC0, 0xD0, 0xE0]
+    for i in 0..zero.len() {
+        let h = zero[i]
+        let h1: Vec<u8> = [h]
+        let ok: Vec<u8> = [h, 0]
+        let bad1: Vec<u8> = [h, 1]
+        let bad10: Vec<u8> = [h, 10]
+        assert !early_malformed(ok.view_of(), true)
+        assert early_malformed(bad1.view_of(), true)
+        assert early_malformed(bad10.view_of(), true)
+        assert !early_malformed(h1.view_of(), true)
+    }
+    // Multi-byte complete varints are checked too; incomplete ones wait.
+    assert early_malformed(b"\x40\x80\x01", true) // 128
+    assert early_malformed(b"\x40\x81\x01", true) // 129
+    assert !early_malformed(b"\x40\x82\x00", true) // 2
+    assert !early_malformed(b"\x40\x80\x80\x80", true)
+    // Variable-length types are not length-rejected early.
+    assert !early_malformed(b"\x10\x00", true)
+    assert !early_malformed(b"\x30\x05", true)
+    assert !early_malformed(b"\x82\x05", true)
+    assert !early_malformed(b"\xa2\x05", true)
+    assert !early_malformed(b"\x90\x05", true)
 }
